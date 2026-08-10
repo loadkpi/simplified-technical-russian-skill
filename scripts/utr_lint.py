@@ -1002,6 +1002,53 @@ def list_rules() -> str:
     return "\n".join(lines)
 
 
+def run_hook(args) -> int:
+    """Режим хука Claude Code (PostToolUse).
+
+    Читает событие в JSON со стандартного ввода, проверяет записанный файл и
+    возвращает нарушения модели через поле reason. Ход не прерывает.
+    """
+    try:
+        payload = json.load(sys.stdin)
+    except (ValueError, TypeError):
+        return 0
+    tool_input = payload.get("tool_input") or {}
+    tool_response = payload.get("tool_response") or {}
+    path = tool_response.get("filePath") or tool_input.get("file_path")
+    if not isinstance(path, str) or not os.path.isfile(path):
+        return 0
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in TEXT_EXT and ext not in SOURCE_EXT:
+        return 0
+
+    glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    linter = Linter(mode="code" if ext in SOURCE_EXT else "docs",
+                    max_words=args.max_words, max_sentences=args.max_sentences,
+                    glossary=glossary)
+    try:
+        findings = dedupe(analyse(path, linter, args.only_comments))
+    except OSError:
+        return 0
+
+    threshold = SEVERITY_ORDER[args.min_severity or "error"]
+    findings = [f for f in findings if SEVERITY_ORDER[f.severity] >= threshold]
+    if not findings:
+        return 0
+
+    lines = ["Русский текст в %s нарушает УТР (ГОСТ Р 58049—2017). Исправьте:" % path]
+    for finding in findings[:20]:
+        lines.append("- строка %d, %s (пункт %s): %s"
+                     % (finding.line, finding.rule, finding.clause, finding.message))
+    if len(findings) > 20:
+        lines.append("- ещё %d находок" % (len(findings) - 20))
+    print(json.dumps({
+        "decision": "block",
+        "reason": "\n".join(lines),
+        "systemMessage": "УТР: найдено нарушений — %d" % len(findings),
+    }, ensure_ascii=False))
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="utr_lint.py",
@@ -1020,8 +1067,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--format", choices=["text", "json"], default="text", help="формат вывода")
     parser.add_argument("--fail-on", choices=["error", "warning", "info", "never"], default="error",
                         help="уровень, при котором код возврата равен 1")
-    parser.add_argument("--min-severity", choices=["error", "warning", "info"], default="info",
-                        help="не показывать находки ниже уровня")
+    parser.add_argument("--min-severity", choices=["error", "warning", "info"], default=None,
+                        help="не показывать находки ниже уровня (по умолчанию info, в режиме --hook — error)")
+    parser.add_argument("--hook", action="store_true",
+                        help="режим хука Claude Code: читает событие PostToolUse со стандартного ввода")
     parser.add_argument("--list-rules", action="store_true", help="показать список правил и выйти")
     parser.add_argument("--version", action="version", version="utr_lint %s" % VERSION)
     args = parser.parse_args(argv)
@@ -1029,6 +1078,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.list_rules:
         print(list_rules())
         return 0
+    if args.hook:
+        return run_hook(args)
     if not args.paths:
         parser.print_help()
         return 0
@@ -1045,7 +1096,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("Файл не прочитан: %s (%s)" % (path, error), file=sys.stderr)
 
     findings = dedupe(findings)
-    threshold = SEVERITY_ORDER[args.min_severity]
+    threshold = SEVERITY_ORDER[args.min_severity or "info"]
     findings = [f for f in findings if SEVERITY_ORDER[f.severity] >= threshold]
     findings.sort(key=lambda f: (f.path, f.line, -SEVERITY_ORDER[f.severity], f.rule))
 

@@ -60,7 +60,7 @@ class MainTest(unittest.TestCase):
         self.assertIn(root, stderr.getvalue())
 
     def test_readable_file_returns_success(self):
-        # Файл закрыт до проверки: Windows не даёт открыть его второй раз.
+        # Тест закрывает файл до проверки: Windows не даёт открыть его второй раз.
         root = tempfile.mkdtemp()
         try:
             path = os.path.join(root, "doc.md")

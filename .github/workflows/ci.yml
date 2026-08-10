@@ -31,8 +31,8 @@ jobs:
           - os: macos-latest
             python: "3.13"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Запустить тесты
@@ -40,13 +40,13 @@ jobs:
         run: python -m unittest discover -s tests -v 2>&1 | tee result.log
       - name: Убедиться, что тест прав доступа не пропущен
         # Тест снимает права через chmod и пропускает себя вне POSIX и под root.
-        # Молчаливый пропуск делает тест бесполезным, поэтому шаг ломает сборку.
+        # Пропуск не ломает набор тестов, поэтому шаг ищет в журнале «ok».
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          if grep -q "skipped" result.log; then
-            grep "skipped" result.log >&2
-            echo "Раннер позволяет запустить тест, но тест пропущен." >&2
+          if ! grep -q 'test_unreadable_directory_returns_read_error .*\.\.\. ok' result.log; then
+            echo "Раннер позволяет запустить тест на права доступа, но тест не прошёл:" >&2
+            grep 'test_unreadable_directory_returns_read_error' result.log >&2 || true
             exit 1
           fi
 
@@ -54,8 +54,8 @@ jobs:
     name: Линтер УТР
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       # Сборка падает только на ошибках. Предупреждения оставили сознательно:
@@ -64,8 +64,8 @@ jobs:
         run: python scripts/utr_lint.py --min-severity error SKILL.md AGENTS.md README.md references/ examples/
       - name: Проверить журнал изменений
         run: python scripts/utr_lint.py --mode report --min-severity error CHANGELOG.md
-      - name: Проверить комментарии в этом файле
-        run: python scripts/utr_lint.py --mode code --min-severity error .github/workflows/ci.yml
+      - name: Проверить комментарии в коде
+        run: python scripts/utr_lint.py --mode code --min-severity error scripts/ tests/ .github/workflows/ci.yml
       - name: Показать предупреждения
         # Итог сборки не зависит от этого шага. Список нужен, чтобы видеть,
         # как растёт число предупреждений.

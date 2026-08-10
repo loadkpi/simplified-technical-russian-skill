@@ -2,6 +2,8 @@
 
 # Упрощённый технический русский (УТР) — навык для ИИ-агентов
 
+[![Проверки](https://github.com/loadkpi/simplified-technical-russian-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/loadkpi/simplified-technical-russian-skill/actions/workflows/ci.yml)
+
 Навык заставляет Claude Code, Codex, Cursor и другие ИИ-агенты писать русский
 текст по правилам **упрощённого технического русского языка (УТР)** из
 **ГОСТ Р 58049—2017**, раздел 8.2.
@@ -45,7 +47,7 @@ ASD-STE100 (Simplified Technical English), который авиационная
 | `references/checklist.md` | Чек-лист проверки текста |
 | `references/glossary.example.json` | Образец глоссария проекта (пункты 8.1.3—8.1.9) |
 | `examples/before-after.md` | Примеры «было — стало» из стандарта и из практики |
-| `scripts/utr_lint.py` | Линтер на 18 правил. Без зависимостей, Python 3.7 и новее |
+| `scripts/utr_lint.py` | Линтер на 18 правил. Без зависимостей, Python 3.7—3.14 |
 | `CHANGELOG.md` | Что меняется в поведении после `git pull` |
 
 ## Установка
@@ -258,11 +260,23 @@ docs/setup.md:18: STR030 [ошибка] Повелительное наклон�
   run: python3 scripts/utr_lint.py --fail-on error --min-severity warning docs/
 ```
 
+Порог задавайте по уровню `error`. Предупреждения — подсказка, а не приговор:
+пункт 8.2.3.13 требует избегать страдательного залога, а не запрещает его.
+Сборка, которая падает на предупреждениях, заставляет править справочный текст
+ради зелёного значка.
+
+Сам навык проверяет себя в `.github/workflows/ci.yml`: линтер читает `SKILL.md`,
+`AGENTS.md`, `README.md`, `references/`, `examples/`, журнал изменений в режиме
+`report` и комментарии в коде в режиме `code`.
+
 ### Тесты
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+CI прогоняет тесты на Python 3.7—3.14 в Linux и на Python 3.13 в Windows и
+macOS.
 
 ## Границы применения
 

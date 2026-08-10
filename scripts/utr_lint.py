@@ -907,13 +907,14 @@ def shorten(text: str, limit: int = 90) -> str:
 # --------------------------------------------------------------------------
 
 
-def iter_files(paths: Sequence[str]) -> Iterable[str]:
+def iter_files(paths: Sequence[str], on_error=None) -> Iterable[str]:
+    """Обходит пути. on_error получает OSError при недоступном каталоге."""
     for path in paths:
         if path == "-":
             yield path
             continue
         if os.path.isdir(path):
-            for root, dirs, files in os.walk(path):
+            for root, dirs, files in os.walk(path, onerror=on_error):
                 dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}]
                 for name in sorted(files):
                     ext = os.path.splitext(name)[1].lower()
@@ -1066,7 +1067,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--lexicon", help="файл глоссария проекта в формате JSON (8.1.7)")
     parser.add_argument("--format", choices=["text", "json"], default="text", help="формат вывода")
     parser.add_argument("--fail-on", choices=["error", "warning", "info", "never"], default="error",
-                        help="уровень, при котором код возврата равен 1")
+                        help="уровень, при котором код возврата равен 1 "
+                             "(код 2 при ошибке чтения — независимо от этого флага)")
     parser.add_argument("--min-severity", choices=["error", "warning", "info"], default=None,
                         help="не показывать находки ниже уровня (по умолчанию info, в режиме --hook — error)")
     parser.add_argument("--hook", action="store_true",
@@ -1089,11 +1091,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_sentences=args.max_sentences, glossary=glossary)
 
     findings: List[Finding] = []
-    for path in iter_files(args.paths):
+    read_error = False
+
+    def note_walk_error(error: OSError) -> None:
+        nonlocal read_error
+        print("Каталог не прочитан: %s (%s)"
+              % (getattr(error, "filename", "?"), error), file=sys.stderr)
+        read_error = True
+
+    for path in iter_files(args.paths, on_error=note_walk_error):
         try:
             findings.extend(analyse(path, linter, args.only_comments))
         except OSError as error:
             print("Файл не прочитан: %s (%s)" % (path, error), file=sys.stderr)
+            read_error = True
 
     findings = dedupe(findings)
     threshold = SEVERITY_ORDER[args.min_severity or "info"]
@@ -1105,6 +1116,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(report_text(findings, show_rules=bool(findings)))
 
+    if read_error:
+        return 2
     if args.fail_on == "never":
         return 0
     limit = SEVERITY_ORDER[args.fail_on]

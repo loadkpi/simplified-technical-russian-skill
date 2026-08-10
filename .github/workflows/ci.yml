@@ -1,0 +1,72 @@
+name: Проверки
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # Раннер перенаправляет вывод в файл. Без этой переменной Windows пишет
+  # кириллицу в однобайтовой кодировке и портит текст в журнале сборки.
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  tests:
+    name: Тесты — ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          # Python 3.7 доступен только на ubuntu-22.04. Для ubuntu-24.04 сборки нет.
+          - os: ubuntu-22.04
+            python: "3.7"
+          - os: windows-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Запустить тесты
+        shell: bash
+        run: python -m unittest discover -s tests -v 2>&1 | tee result.log
+      - name: Убедиться, что тест прав доступа не пропущен
+        # Тест снимает права через chmod и пропускает себя вне POSIX и под root.
+        # Молчаливый пропуск делает тест бесполезным, поэтому шаг ломает сборку.
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if grep -q "skipped" result.log; then
+            grep "skipped" result.log >&2
+            echo "Раннер позволяет запустить тест, но тест пропущен." >&2
+            exit 1
+          fi
+
+  utr:
+    name: Линтер УТР
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # Сборка падает только на ошибках. Предупреждения оставили сознательно:
+      # пункт 8.2.3.13 требует избегать страдательного залога, а не запрещает его.
+      - name: Проверить документацию
+        run: python scripts/utr_lint.py --min-severity error SKILL.md AGENTS.md README.md references/ examples/
+      - name: Проверить журнал изменений
+        run: python scripts/utr_lint.py --mode report --min-severity error CHANGELOG.md
+      - name: Проверить комментарии в этом файле
+        run: python scripts/utr_lint.py --mode code --min-severity error .github/workflows/ci.yml
+      - name: Показать предупреждения
+        # Итог сборки не зависит от этого шага. Список нужен, чтобы видеть,
+        # как растёт число предупреждений.
+        run: python scripts/utr_lint.py --min-severity warning --fail-on never SKILL.md AGENTS.md README.md references/ examples/

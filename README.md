@@ -46,6 +46,7 @@ ASD-STE100 (Simplified Technical English), который авиационная
 | `references/glossary.example.json` | Образец глоссария проекта (пункты 8.1.3—8.1.9) |
 | `examples/before-after.md` | Примеры «было — стало» из стандарта и из практики |
 | `scripts/utr_lint.py` | Линтер на 18 правил. Без зависимостей, Python 3.7 и новее |
+| `CHANGELOG.md` | Что меняется в поведении после `git pull` |
 
 ## Установка
 

@@ -182,6 +182,7 @@ README, описания коммитов, ответы в чате — пиши
 ```bash
 python3 scripts/utr_lint.py README.md                    # проверить документ
 python3 scripts/utr_lint.py --mode code src/service.py   # проверить комментарии
+python3 scripts/utr_lint.py --mode report MR.md          # описание MR, журнал изменений
 python3 scripts/utr_lint.py docs/                        # проверить каталог
 python3 scripts/utr_lint.py --format json --fail-on error docs/
 python3 scripts/utr_lint.py --lexicon glossary.json docs/

@@ -703,11 +703,15 @@ class Linter:
             self.add(out, path, line, "STR012", "warning", "8.2.3.13",
                      "Возможен страдательный залог: «%s». Примените действительный залог." % match.group(0),
                      match.group(0))
-        for match in SHORT_PASSIVE.finditer(sentence):
-            if match.group(0).lower() in SHORT_PASSIVE_STOP:
-                continue
-            self.add(out, path, line, "STR012", "warning", "8.2.3.13",
-                     "Возможно краткое страдательное причастие: «%s»." % match.group(0), match.group(0))
+        if self.mode != "report":
+            # В отчёте краткое причастие сообщает результат: «Кэш переписан».
+            # Пункт 8.2.3.13 ограничен инструкциями, отчёт под него не подпадает.
+            for match in SHORT_PASSIVE.finditer(sentence):
+                if match.group(0).lower() in SHORT_PASSIVE_STOP:
+                    continue
+                self.add(out, path, line, "STR012", "warning", "8.2.3.13",
+                         "Возможно краткое страдательное причастие: «%s»." % match.group(0),
+                         match.group(0))
         for match in BE_PASSIVE.finditer(sentence):
             self.add(out, path, line, "STR012", "warning", "8.2.3.13",
                      "Страдательный залог: «%s»." % match.group(0), match.group(0))
@@ -1056,8 +1060,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         description="Линтер упрощённого технического русского языка (ГОСТ Р 58049-2017, раздел 8.2).",
     )
     parser.add_argument("paths", nargs="*", help="файлы или каталоги; «-» читает стандартный ввод")
-    parser.add_argument("--mode", choices=["docs", "code", "chat"], default="docs",
-                        help="режим проверки: docs (по умолчанию), code, chat")
+    parser.add_argument("--mode", choices=["docs", "code", "chat", "report"], default="docs",
+                        help="режим проверки: docs (по умолчанию), code, chat, "
+                             "report (описание MR, журнал изменений — краткое причастие разрешено)")
     parser.add_argument("--only-comments", dest="only_comments", action="store_true", default=None,
                         help="проверять только комментарии в исходных файлах")
     parser.add_argument("--full-text", dest="only_comments", action="store_false",

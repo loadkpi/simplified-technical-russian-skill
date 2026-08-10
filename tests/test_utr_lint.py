@@ -53,5 +53,26 @@ class MainTest(unittest.TestCase):
         self.assertEqual(result, 0)
 
 
+class ReportModeTest(unittest.TestCase):
+    """Отчёт о работе: краткое причастие сообщает результат (8.2.3.13 про инструкции)."""
+
+    def _codes(self, text, mode):
+        linter = utr_lint.Linter(mode=mode)
+        units = utr_lint.prepare_markdown(text.splitlines())
+        return {f.rule for f in linter.check_document("x.md", units)}
+
+    def test_short_participle_allowed_in_report(self):
+        self.assertNotIn("STR012", self._codes("Гонка исправлена.", "report"))
+
+    def test_short_participle_flagged_in_docs(self):
+        self.assertIn("STR012", self._codes("Гонка исправлена.", "docs"))
+
+    def test_verbose_passive_still_flagged_in_report(self):
+        self.assertIn("STR012", self._codes("Гонка была исправлена.", "report"))
+
+    def test_reflexive_passive_still_flagged_in_report(self):
+        self.assertIn("STR012", self._codes("Гонка исправляется.", "report"))
+
+
 if __name__ == "__main__":
     unittest.main()

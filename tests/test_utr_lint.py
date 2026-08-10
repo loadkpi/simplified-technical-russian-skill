@@ -60,13 +60,19 @@ class MainTest(unittest.TestCase):
         self.assertIn(root, stderr.getvalue())
 
     def test_readable_file_returns_success(self):
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".md", encoding="utf-8") as handle:
-            handle.write("Проверьте файл.\n")
-            handle.flush()
-            with contextlib.redirect_stdout(io.StringIO()):
-                result = utr_lint.main([handle.name])
+        # Тест закрывает файл до проверки: Windows не даёт открыть его второй раз.
+        root = tempfile.mkdtemp()
+        try:
+            path = os.path.join(root, "doc.md")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("Проверьте файл.\n")
 
-        self.assertEqual(result, 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = utr_lint.main([path])
+
+            self.assertEqual(result, 0)
+        finally:
+            shutil.rmtree(root)
 
 
 class ReportModeTest(unittest.TestCase):

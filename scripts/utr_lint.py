@@ -1089,11 +1089,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     max_sentences=args.max_sentences, glossary=glossary)
 
     findings: List[Finding] = []
+    read_error = False
     for path in iter_files(args.paths):
         try:
             findings.extend(analyse(path, linter, args.only_comments))
         except OSError as error:
             print("Файл не прочитан: %s (%s)" % (path, error), file=sys.stderr)
+            read_error = True
 
     findings = dedupe(findings)
     threshold = SEVERITY_ORDER[args.min_severity or "info"]
@@ -1105,6 +1107,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         print(report_text(findings, show_rules=bool(findings)))
 
+    if read_error:
+        return 2
     if args.fail_on == "never":
         return 0
     limit = SEVERITY_ORDER[args.fail_on]

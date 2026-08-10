@@ -5,6 +5,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,6 +43,21 @@ class MainTest(unittest.TestCase):
         finally:
             os.chmod(closed, 0o755)
             shutil.rmtree(root)
+
+    def test_walk_error_returns_read_error(self):
+        def fail_walk(path, onerror):
+            onerror(PermissionError(13, "Permission denied", path))
+            return []
+
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as root:
+            with mock.patch.object(utr_lint.os, "walk", side_effect=fail_walk):
+                with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                    result = utr_lint.main([root, "--fail-on", "never"])
+
+        self.assertEqual(result, 2)
+        self.assertIn("Каталог не прочитан", stderr.getvalue())
+        self.assertIn(root, stderr.getvalue())
 
     def test_readable_file_returns_success(self):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".md", encoding="utf-8") as handle:

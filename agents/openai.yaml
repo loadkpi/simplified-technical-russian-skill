@@ -1,0 +1,7 @@
+interface:
+  display_name: "Упрощённый технический русский"
+  short_description: "Пишите русский технический текст по правилам УТР"
+  default_prompt: "Примените $simplified-technical-russian к этому русскому техническому тексту."
+
+policy:
+  allow_implicit_invocation: true

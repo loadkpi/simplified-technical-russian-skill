@@ -39,6 +39,7 @@ ASD-STE100 (Simplified Technical English), который авиационная
 | Файл | Назначение |
 |---|---|
 | `SKILL.md` | Сам навык: правила, режимы работы, приоритеты, формат вывода |
+| `agents/openai.yaml` | Название, описание и начальный запрос для интерфейса Codex |
 | `references/gost-58049-utr.md` | Правила раздела 8.2 по пунктам, с примерами стандарта |
 | `references/code-comments.md` | Адаптация к коду, коммитам, логам и сообщениям об ошибках |
 | `references/lexicon.md` | Замены канцелярита, англицизмов, жаргона и метафор |
@@ -70,7 +71,27 @@ git clone https://github.com/loadkpi/simplified-technical-russian-skill \
 Проверка: спросите агента «какие навыки доступны» или напишите «перепиши этот
 комментарий по УТР».
 
-### Codex CLI и другие агенты с AGENTS.md
+### Codex CLI
+
+Для одного проекта:
+
+```bash
+git clone https://github.com/loadkpi/simplified-technical-russian-skill \
+  .agents/skills/simplified-technical-russian
+```
+
+Для всех проектов:
+
+```bash
+git clone https://github.com/loadkpi/simplified-technical-russian-skill \
+  ~/.agents/skills/simplified-technical-russian
+```
+
+Codex найдёт навык и прочитает файл `agents/openai.yaml`.
+
+### Другие агенты с AGENTS.md
+
+Клонируйте навык в проект:
 
 ```bash
 git clone https://github.com/loadkpi/simplified-technical-russian-skill \

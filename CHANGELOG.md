@@ -8,14 +8,16 @@
 
 ## Не выпущено
 
-### Исправлено
+### Изменено
 
-- Фронтматтер `SKILL.md` содержит только поля `name` и `description`.
-  Валидатор навыков Codex принимает этот формат.
+- Версия навыка перенесена из поля `version` в `metadata.version`.
+- Путь установки для Codex изменён на `.agents/skills/simplified-technical-russian`.
+  Codex находит навык автоматически и читает файл `agents/openai.yaml`.
 
 ### Добавлено
 
 - Файл `agents/openai.yaml` задаёт данные интерфейса Codex.
+- Поле `policy.allow_implicit_invocation` явно включает автоматический вызов навыка.
 
 ## 1.1.0 — 2026-08-10
 

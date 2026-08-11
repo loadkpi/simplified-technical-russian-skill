@@ -71,7 +71,27 @@ git clone https://github.com/loadkpi/simplified-technical-russian-skill \
 Проверка: спросите агента «какие навыки доступны» или напишите «перепиши этот
 комментарий по УТР».
 
-### Codex CLI и другие агенты с AGENTS.md
+### Codex CLI
+
+Для одного проекта:
+
+```bash
+git clone https://github.com/loadkpi/simplified-technical-russian-skill \
+  .agents/skills/simplified-technical-russian
+```
+
+Для всех проектов:
+
+```bash
+git clone https://github.com/loadkpi/simplified-technical-russian-skill \
+  ~/.agents/skills/simplified-technical-russian
+```
+
+Codex найдёт навык и прочитает файл `agents/openai.yaml`.
+
+### Другие агенты с AGENTS.md
+
+Клонируйте навык в проект:
 
 ```bash
 git clone https://github.com/loadkpi/simplified-technical-russian-skill \

@@ -29,7 +29,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 SEVERITY_RU = {"info": "подсказка", "warning": "предупреждение", "error": "ошибка"}
@@ -924,30 +924,40 @@ def shorten(text: str, limit: int = 90) -> str:
 # Сравнение исходника и результата (--before)
 # --------------------------------------------------------------------------
 
-CODE_SPAN_RE = re.compile(r"`+([^`\n]+?)`+")
-QUOTE_LITERAL_RE = re.compile(r"«([^»\n]+)»|“([^”\n]+)”|\"([^\"\n]{1,120})\"")
+CODE_SPAN_RE = re.compile(r"(?<!`)`{1,8}([^`\n]+?)(?<!`)`{1,8}(?!`)")
+QUOTE_LITERAL_RE = re.compile(r"«([^«»\n]+)»|“([^“”\n]+)”|\"([^\"\n]{1,120})\"")
 URL_LITERAL_RE = re.compile(r"https?://[^\s<>«»`]+")
 PATH_LITERAL_RE = re.compile(r"(?<![\w.-])(?:/|\./|\.\./)[\w./-]+")
 KEY_LITERAL_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
 EXTRA_LITERAL_RES = (URL_LITERAL_RE, PATH_LITERAL_RE, KEY_LITERAL_RE)
 
-NUMBER_RE = re.compile(r"(?<![\w])[+-]?\d+(?:[.,]\d+)*")
+NUMBER_RE = re.compile(r"(?<![\w])[+-]?\d+(?:[.,]\d+){0,3}")
 THOUSANDS_RE = re.compile(r"(?<=\d)[ \u00a0](?=\d{3}\b)")
 UNIT_RE = re.compile(
-    r"(?<![\w])([+-]?\d+(?:[.,]\d+)*)\s*"
-    r"(мс|миллисекунд[а-яё]*|секунд[а-яё]*|сек|с|минут[а-яё]*|мин|час[а-яё]*|ч|"
-    r"кб|мб|гб|тб|байт[а-яё]*|мм|см|км|кг|м|г|%|°c|ms|s|min|h|kb|mb|gb)(?!\w)",
+    r"(?<![\w])([+-]?\d+(?:[.,]\d+){0,3})\s*"
+    r"(миллисекунд[а-яё]*|мс|секунд[а-яё]*|сек|с|минут[а-яё]*|мин|час[а-яё]*|ч|"
+    r"терабайт[а-яё]*|гигабайт[а-яё]*|мегабайт[а-яё]*|килобайт[а-яё]*|байт[а-яё]*|тб|гб|мб|кб|"
+    r"миллиметр[а-яё]*|сантиметр[а-яё]*|километр[а-яё]*|метр[а-яё]*|мм|см|км|м|"
+    r"килограмм[а-яё]*|грамм[а-яё]*|кг|г|год[а-яё]*|%|°c|ms|s|min|h|kb|mb|gb)(?!\w)",
     re.IGNORECASE,
 )
 UNIT_CANON = [
-    ("мс", "ms"), ("миллисекунд", "ms"), ("ms", "ms"),
+    ("миллисекунд", "ms"), ("мс", "ms"), ("ms", "ms"),
     ("секунд", "s"), ("сек", "s"), ("с", "s"), ("s", "s"),
     ("минут", "min"), ("мин", "min"), ("min", "min"),
     ("час", "h"), ("ч", "h"), ("h", "h"),
-    ("кб", "KB"), ("kb", "KB"), ("мб", "MB"), ("mb", "MB"),
-    ("гб", "GB"), ("gb", "GB"), ("тб", "TB"),
-    ("байт", "B"), ("мм", "mm"), ("см", "cm"), ("км", "km"),
-    ("кг", "kg"), ("м", "m"), ("г", "g"), ("%", "%"), ("°c", "°C"),
+    ("терабайт", "TB"), ("тб", "TB"),
+    ("гигабайт", "GB"), ("гб", "GB"), ("gb", "GB"),
+    ("мегабайт", "MB"), ("мб", "MB"), ("mb", "MB"),
+    ("килобайт", "KB"), ("кб", "KB"), ("kb", "KB"),
+    ("байт", "B"),
+    ("миллиметр", "mm"), ("мм", "mm"),
+    ("сантиметр", "cm"), ("см", "cm"),
+    ("километр", "km"), ("км", "km"),
+    ("метр", "m"), ("м", "m"),
+    ("килограмм", "kg"), ("кг", "kg"),
+    ("грамм", "g"), ("г", "g"),
+    ("год", "year"), ("%", "%"), ("°c", "°C"),
 ]
 
 BOUND_RE = re.compile(
@@ -969,6 +979,8 @@ MARKERS = [
     ("STR117", "одновременности", re.compile(r"\b(?:одновременно|удерживая|в то же время)\b", re.IGNORECASE)),
 ]
 RESTRICTION_RE = re.compile(r"\b(?:только|лишь|исключительно)\b", re.IGNORECASE)
+# Синонимы внутри одной группы не считаются изменением смысла.
+MARKER_CANON = {"STR115": {"лишь": "только", "исключительно": "только"}}
 
 
 def literal_spans(text: str) -> List[Tuple[int, int]]:
@@ -994,19 +1006,27 @@ def merged_spans(text: str) -> List[Tuple[int, int]]:
     return out
 
 
+def mask_from_spans(text: str, spans: List[Tuple[int, int]]) -> str:
+    """Заменяет литералы пробелами, не создавая объект на каждый символ."""
+    parts = []
+    last = 0
+    for start, end in spans:
+        parts.append(text[last:start])
+        parts.append(" " * (end - start))
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
 def mask_literals(text: str) -> str:
     """Заменяет литералы пробелами: проверки смысла не считают код и цитаты."""
-    chars = list(text)
-    for start, end in merged_spans(text):
-        for index in range(start, end):
-            if chars[index] != "\n":
-                chars[index] = " "
-    return "".join(chars)
+    return mask_from_spans(text, merged_spans(text))
 
 
-def literal_counter(text: str) -> Counter:
+def literal_counter(text: str, spans: Optional[List[Tuple[int, int]]] = None) -> Counter:
+    spans = merged_spans(text) if spans is None else spans
     out: Counter = Counter()
-    for start, end in merged_spans(text):
+    for start, end in spans:
         value = " ".join(text[start:end].split())
         if value:
             out[value] += 1
@@ -1030,24 +1050,31 @@ def normalize_number(token: str) -> str:
     return ("-" if sign == "-" else "") + whole + "." + frac
 
 
-def number_counter(text: str) -> Counter:
-    masked = THOUSANDS_RE.sub("", mask_literals(text))
+def number_counter(text: str, masked: Optional[str] = None) -> Counter:
+    masked = mask_literals(text) if masked is None else masked
+    masked = THOUSANDS_RE.sub("", masked)
     return Counter(normalize_number(match.group(0)) for match in NUMBER_RE.finditer(masked))
 
 
-def canon_unit(unit: str) -> str:
+def canon_unit(unit: str, number: str = "") -> str:
     low = unit.lower().replace("ё", "е")
+    if low.startswith("год"):
+        return "year"
+    if low == "г" and re.match(r"^(?:1[89]|20)\d{2}$", number):
+        return "year"  # «2020 г.» означает год, а не граммы
     for prefix, canon in UNIT_CANON:
         if low == prefix or (len(prefix) > 1 and low.startswith(prefix)):
             return canon
     return low
 
 
-def quantity_counter(text: str) -> Counter:
-    masked = THOUSANDS_RE.sub("", mask_literals(text))
+def quantity_counter(text: str, masked: Optional[str] = None) -> Counter:
+    masked = mask_literals(text) if masked is None else masked
+    masked = THOUSANDS_RE.sub("", masked)
     out: Counter = Counter()
     for match in UNIT_RE.finditer(masked):
-        out[(normalize_number(match.group(1)), canon_unit(match.group(2)))] += 1
+        number = normalize_number(match.group(1))
+        out[(number, canon_unit(match.group(2), number))] += 1
     return out
 
 
@@ -1056,20 +1083,37 @@ def canon_bound(value: str) -> str:
     return BOUND_CANON.get(low, low)
 
 
-def marker_counters(text: str) -> Dict[str, Counter]:
-    masked = BOUND_RE.sub(lambda m: " " * len(m.group(0)), mask_literals(text))
-    return {rule: Counter(m.group(0).lower() for m in regex.finditer(masked))
-            for rule, _, regex in MARKERS}
+def marker_counters(text: str, masked: Optional[str] = None) -> Dict[str, Counter]:
+    masked = mask_literals(text) if masked is None else masked
+    masked = BOUND_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    return {rule: Counter(
+        MARKER_CANON.get(rule, {}).get(m.group(0).lower(), m.group(0).lower())
+        for m in regex.finditer(masked)
+    ) for rule, _, regex in MARKERS}
 
 
-def restriction_targets(text: str) -> List[Tuple[str, ...]]:
-    masked = mask_literals(text)
+def bound_counter(masked: str) -> Counter:
+    """Считает числовые границы. «Более удобно» без числа границей не считается."""
+    out: Counter = Counter()
+    for match in BOUND_RE.finditer(masked):
+        tail = masked[match.end(): match.end() + 20]
+        head = masked[max(0, match.start() - 15): match.start()]
+        if not re.search(r"\d", tail + head):
+            continue
+        out[canon_bound(match.group(0))] += 1
+    return out
+
+
+def restriction_targets(text: str, masked: Optional[str] = None) -> List[Tuple[str, ...]]:
+    masked = mask_literals(text) if masked is None else masked
     out = []
     for match in RESTRICTION_RE.finditer(masked):
         tail = re.split(r"[.!?;\n]", masked[match.end(): match.end() + 60], maxsplit=1)[0]
         tail = RESTRICTION_RE.split(tail)[0]
-        words = re.findall(r"[а-яё]+", tail, re.IGNORECASE)[:2]
-        out.append(tuple(word.lower().replace("ё", "е") for word in words))
+        words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+(?:-[A-Za-zА-Яа-яЁё0-9]+)*", tail)[:2]
+        target = tuple(word.lower().replace("ё", "е") for word in words)
+        if target:
+            out.append(target)
     return out
 
 
@@ -1086,12 +1130,18 @@ def compare_texts(before: str, after: str, path: str) -> List[Finding]:
     Проверка рекомендательная: она сообщает о возможной потере, а не
     доказывает сохранение смысла.
     """
+    if before == after:
+        return []
+    spans_before, spans_after = merged_spans(before), merged_spans(after)
+    masked_before = mask_from_spans(before, spans_before)
+    masked_after = mask_from_spans(after, spans_after)
     findings: List[Finding] = []
 
     def add(rule: str, message: str) -> None:
         findings.append(Finding(path, None, rule, "warning", "адаптация навыка", message))
 
-    before_literals, after_literals = literal_counter(before), literal_counter(after)
+    before_literals = literal_counter(before, spans_before)
+    after_literals = literal_counter(after, spans_after)
     lost, added = before_literals - after_literals, after_literals - before_literals
     if lost or added:
         parts = []
@@ -1102,7 +1152,8 @@ def compare_texts(before: str, after: str, path: str) -> List[Finding]:
         add("STR101", "Состав технических литералов изменился (%s). Сверьте исходник и результат."
             % "; ".join(parts))
 
-    before_numbers, after_numbers = number_counter(before), number_counter(after)
+    before_numbers = number_counter(before, masked_before)
+    after_numbers = number_counter(after, masked_after)
     if before_numbers != after_numbers:
         parts = []
         lost, added = before_numbers - after_numbers, after_numbers - before_numbers
@@ -1113,28 +1164,35 @@ def compare_texts(before: str, after: str, path: str) -> List[Finding]:
         add("STR102", "Состав чисел изменился (%s). Проверьте каждое число с его объектом."
             % "; ".join(parts))
     else:
-        before_q, after_q = quantity_counter(before), quantity_counter(after)
+        before_q = quantity_counter(before, masked_before)
+        after_q = quantity_counter(after, masked_after)
         lost_q = before_q - after_q
         if lost_q:
             pairs = ["%s %s" % pair for pair in list(lost_q)[:5]]
             add("STR103", "Число осталось, а единица измерения изменилась: было %s. Сверьте величину."
                 % ", ".join(pairs))
 
-    before_markers, after_markers = marker_counters(before), marker_counters(after)
+    before_markers = marker_counters(before, masked_before)
+    after_markers = marker_counters(after, masked_after)
     for rule, label, _ in MARKERS:
-        old = sum(before_markers[rule].values())
-        new = sum(after_markers[rule].values())
-        if old != new:
-            add(rule, "Маркеров %s: было %d, стало %d. Сверьте смысл." % (label, old, new))
+        old_counter, new_counter = before_markers[rule], after_markers[rule]
+        if old_counter == new_counter:
+            continue
+        parts = []
+        if old_counter - new_counter:
+            parts.append("пропало: " + format_counter(old_counter - new_counter))
+        if new_counter - old_counter:
+            parts.append("добавилось: " + format_counter(new_counter - old_counter))
+        add(rule, "Маркеров %s: было %d, стало %d (%s). Сверьте смысл."
+            % (label, sum(old_counter.values()), sum(new_counter.values()), "; ".join(parts)))
 
-    before_bounds = Counter(canon_bound(m.group(0)) for m in BOUND_RE.finditer(mask_literals(before)))
-    after_bounds = Counter(canon_bound(m.group(0)) for m in BOUND_RE.finditer(mask_literals(after)))
+    before_bounds, after_bounds = bound_counter(masked_before), bound_counter(masked_after)
     if before_bounds != after_bounds:
         add("STR118", "Числовая граница изменилась: было %s, стало %s."
             % (format_counter(before_bounds), format_counter(after_bounds)))
 
-    before_restrictions = Counter(restriction_targets(before))
-    after_restrictions = Counter(restriction_targets(after))
+    before_restrictions = Counter(restriction_targets(before, masked_before))
+    after_restrictions = Counter(restriction_targets(after, masked_after))
     if (sum(before_restrictions.values()) == sum(after_restrictions.values())
             and before_restrictions != after_restrictions):
         examples = []
@@ -1211,7 +1269,11 @@ def analyse(path: str, linter: Linter, only_comments: Optional[bool],
     else:
         findings = linter.check_document(path, prepare_markdown(lines))
     if before_text is not None:
-        findings.extend(compare_texts(before_text, "\n".join(lines), path))
+        before_cmp, after_cmp = before_text, "\n".join(lines)
+        if use_comments and ext in SOURCE_EXT:
+            before_cmp = "\n".join(t for _, t in extract_comments(before_text.splitlines(), ext))
+            after_cmp = "\n".join(t for _, t in extract_comments(lines, ext))
+        findings.extend(compare_texts(before_cmp, after_cmp, path))
     return [f for f in findings if f.line is None or f.line not in skip]
 
 
@@ -1345,6 +1407,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.list_rules:
         print(list_rules())
         return 0
+    if args.hook and args.before:
+        print("Параметры --hook и --before не сочетаются.", file=sys.stderr)
+        return 2
     if args.hook:
         return run_hook(args)
     if not args.paths:
@@ -1353,9 +1418,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     before_text = None
     if args.before:
-        if len(args.paths) != 1 or args.paths[0] == "-":
-            print("Параметр --before требует ровно один файл и не работает со стандартным вводом.",
-                  file=sys.stderr)
+        if (len(args.paths) != 1 or args.paths[0] == "-" or args.before == "-"
+                or os.path.isdir(args.paths[0])):
+            print("Параметр --before требует ровно один файл: каталог и стандартный ввод "
+                  "не поддерживаются.", file=sys.stderr)
             return 2
         try:
             before_text = "\n".join(read_lines(args.before))

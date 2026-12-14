@@ -1,5 +1,6 @@
 import contextlib
 import io
+import time
 import os
 import shutil
 import sys
@@ -118,8 +119,64 @@ class BeforeAfterTest(unittest.TestCase):
         self.assertIn("STR110", self._codes("Не удаляйте файл.", "Удалите файл."))
 
     def test_bound_change_detected(self):
-        self.assertIn("STR118", self._codes("Повторите не более двух раз.",
-                                           "Повторите не менее двух раз."))
+        self.assertIn("STR118", self._codes("Повторите не более 2 раз.",
+                                           "Повторите не менее 2 раз."))
+
+    def test_year_is_not_unit_change(self):
+        self.assertNotIn("STR103", self._codes("Документ принят в 2020 г.",
+                                              "Документ принят в 2020 году."))
+
+    def test_full_unit_forms_match_short_forms(self):
+        self.assertNotIn("STR103", self._codes("Длина 5 м. Кабель 10 см.",
+                                              "Длина 5 метров. Кабель 10 сантиметров."))
+
+    def test_comparative_more_is_not_bound(self):
+        self.assertNotIn("STR118", self._codes("Это более удобно.", "Это удобнее."))
+
+    def test_marker_replacement_detected(self):
+        self.assertIn("STR110", self._codes("Не удаляйте файл.", "Без удаления файла."))
+
+    def test_latin_restriction_target(self):
+        messages = [f.message for f in utr_lint.compare_texts("только API", "только API-ключ", "x.md")]
+        self.assertTrue(any("api-ключ" in message for message in messages))
+
+    def test_empty_restriction_target_not_reported(self):
+        self.assertNotIn("STR120", self._codes("Только копию.", "Только."))
+
+    def test_code_span_still_detected(self):
+        self.assertIn("STR101", self._codes("Ключ `API_KEY`.", "Ключ."))
+
+    def test_quote_still_detected(self):
+        self.assertIn("STR101", self._codes("Надпись «Стоп».", "Надпись."))
+
+    def test_before_rejects_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                result = utr_lint.main([root, "--before", os.path.join(root, "before.md")])
+        self.assertEqual(result, 2)
+
+    def test_before_rejects_stdin(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = utr_lint.main(["a.md", "--before", "-"])
+        self.assertEqual(result, 2)
+
+    def test_hook_and_before_conflict(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = utr_lint.main(["--hook", "--before", "before.md"])
+        self.assertEqual(result, 2)
+
+    def test_adversarial_number_chain_is_fast(self):
+        start = time.monotonic()
+        utr_lint.quantity_counter("1" + ",1" * 4000)
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_adversarial_backtick_run_is_fast(self):
+        start = time.monotonic()
+        utr_lint.literal_counter("`" * 4000)
+        self.assertLess(time.monotonic() - start, 2.0)
 
     def test_restriction_scope_change_detected(self):
         self.assertIn("STR120", self._codes("После проверки удалите только временную копию.",

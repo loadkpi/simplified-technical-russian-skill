@@ -90,5 +90,76 @@ class ReportModeTest(unittest.TestCase):
         self.assertIn("STR012", self._codes("Гонка исправляется.", "report"))
 
 
+class BeforeAfterTest(unittest.TestCase):
+    """Сравнение исходника и результата (--before)."""
+
+    def _codes(self, before, after):
+        return {f.rule for f in utr_lint.compare_texts(before, after, "x.md")}
+
+    def test_identical_text_has_no_comparison_findings(self):
+        text = "Таймаут 30 с. Удалите только копию `-f`."
+        self.assertEqual(utr_lint.compare_texts(text, text, "x.md"), [])
+
+    def test_lost_literal_detected(self):
+        self.assertIn("STR101", self._codes("Запустите `--force`.", "Запустите сборку."))
+
+    def test_kept_literal_not_reported(self):
+        self.assertNotIn("STR101", self._codes("Запустите `--force`.", "Запустите `--force` сейчас."))
+
+    def test_number_change_detected(self):
+        self.assertIn("STR102", self._codes("Таймаут 30 с.", "Таймаут 60 с."))
+
+    def test_unit_change_detected(self):
+        codes = self._codes("Таймаут 30 с.", "Таймаут 30 мин.")
+        self.assertIn("STR103", codes)
+        self.assertNotIn("STR102", codes)
+
+    def test_negation_loss_detected(self):
+        self.assertIn("STR110", self._codes("Не удаляйте файл.", "Удалите файл."))
+
+    def test_bound_change_detected(self):
+        self.assertIn("STR118", self._codes("Повторите не более двух раз.",
+                                           "Повторите не менее двух раз."))
+
+    def test_restriction_scope_change_detected(self):
+        self.assertIn("STR120", self._codes("После проверки удалите только временную копию.",
+                                           "Только после проверки удалите временную копию."))
+
+    def test_reordered_restriction_not_reported(self):
+        self.assertNotIn("STR120", self._codes("Только после проверки удалите только копию.",
+                                              "Удалите только копию только после проверки."))
+
+    def test_marker_inside_code_ignored(self):
+        codes = self._codes("Сравните `не более`.", "Сравните.")
+        self.assertIn("STR101", codes)
+        self.assertNotIn("STR110", codes)
+        self.assertNotIn("STR118", codes)
+
+    def test_cli_before_compares(self):
+        with tempfile.TemporaryDirectory() as root:
+            before = os.path.join(root, "before.md")
+            after = os.path.join(root, "after.md")
+            with open(before, "w", encoding="utf-8") as handle:
+                handle.write("Запустите `--force`.\n")
+            with open(after, "w", encoding="utf-8") as handle:
+                handle.write("Запустите сборку.\n")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                result = utr_lint.main([after, "--before", before, "--fail-on", "never"])
+        self.assertEqual(result, 0)
+        self.assertIn("STR101", stdout.getvalue())
+
+    def test_cli_before_requires_one_file(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = utr_lint.main(["a.md", "b.md", "--before", "before.md"])
+        self.assertEqual(result, 2)
+        self.assertIn("--before", stderr.getvalue())
+
+    def test_json_line_is_null_for_document_findings(self):
+        finding = utr_lint.compare_texts("`x`", "", "x.md")[0]
+        self.assertIsNone(finding.as_dict()["line"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,10 +25,11 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 SEVERITY_RU = {"info": "подсказка", "warning": "предупреждение", "error": "ошибка"}
@@ -42,7 +43,7 @@ SEVERITY_RU = {"info": "подсказка", "warning": "предупрежде�
 @dataclass
 class Finding:
     path: str
-    line: int
+    line: Optional[int]
     rule: str
     severity: str
     clause: str
@@ -82,6 +83,19 @@ RULES = [
     ("STR051", "info", "8.2.3.18", "Слово-указатель элемента интерфейса"),
     ("STR060", "warning", "8.2.3.7", "Синоним вместо канонического термина глоссария"),
     ("STR061", "info", "8.2.3.8", "Сокращение без расшифровки при первом употреблении"),
+    ("STR101", "warning", "адаптация навыка", "Изменился состав технических литералов"),
+    ("STR102", "warning", "адаптация навыка", "Изменился состав чисел"),
+    ("STR103", "warning", "адаптация навыка", "Изменилась единица измерения при числе"),
+    ("STR110", "warning", "адаптация навыка", "Изменилось число маркеров отрицания"),
+    ("STR111", "warning", "адаптация навыка", "Изменилось число маркеров обязанности"),
+    ("STR112", "warning", "адаптация навыка", "Изменилось число маркеров разрешения"),
+    ("STR113", "warning", "адаптация навыка", "Изменилось число маркеров рекомендации"),
+    ("STR114", "warning", "адаптация навыка", "Изменилось число маркеров условия"),
+    ("STR115", "warning", "адаптация навыка", "Изменилось число ограничений «только»"),
+    ("STR116", "warning", "адаптация навыка", "Изменилось число исключений"),
+    ("STR117", "warning", "адаптация навыка", "Изменилось число маркеров одновременности"),
+    ("STR118", "warning", "адаптация навыка", "Изменилась числовая граница"),
+    ("STR120", "warning", "адаптация навыка", "Изменился объект ограничения «только»"),
 ]
 
 
@@ -886,7 +900,7 @@ def line_at(offsets: List[Tuple[int, int]], position: int, default: int) -> int:
 
 def dedupe(findings: List[Finding]) -> List[Finding]:
     """Убирает повторы. Один фрагмент в одной строке даёт одну находку."""
-    findings = sorted(findings, key=lambda f: (f.path, f.line, f.rule))
+    findings = sorted(findings, key=lambda f: (f.path, f.line or 0, f.rule))
     seen = set()
     out = []
     for finding in findings:
@@ -904,6 +918,236 @@ def dedupe(findings: List[Finding]) -> List[Finding]:
 def shorten(text: str, limit: int = 90) -> str:
     text = " ".join(text.split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+# --------------------------------------------------------------------------
+# Сравнение исходника и результата (--before)
+# --------------------------------------------------------------------------
+
+CODE_SPAN_RE = re.compile(r"`+([^`\n]+?)`+")
+QUOTE_LITERAL_RE = re.compile(r"«([^»\n]+)»|“([^”\n]+)”|\"([^\"\n]{1,120})\"")
+URL_LITERAL_RE = re.compile(r"https?://[^\s<>«»`]+")
+PATH_LITERAL_RE = re.compile(r"(?<![\w.-])(?:/|\./|\.\./)[\w./-]+")
+KEY_LITERAL_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
+EXTRA_LITERAL_RES = (URL_LITERAL_RE, PATH_LITERAL_RE, KEY_LITERAL_RE)
+
+NUMBER_RE = re.compile(r"(?<![\w])[+-]?\d+(?:[.,]\d+)*")
+THOUSANDS_RE = re.compile(r"(?<=\d)[ \u00a0](?=\d{3}\b)")
+UNIT_RE = re.compile(
+    r"(?<![\w])([+-]?\d+(?:[.,]\d+)*)\s*"
+    r"(мс|миллисекунд[а-яё]*|секунд[а-яё]*|сек|с|минут[а-яё]*|мин|час[а-яё]*|ч|"
+    r"кб|мб|гб|тб|байт[а-яё]*|мм|см|км|кг|м|г|%|°c|ms|s|min|h|kb|mb|gb)(?!\w)",
+    re.IGNORECASE,
+)
+UNIT_CANON = [
+    ("мс", "ms"), ("миллисекунд", "ms"), ("ms", "ms"),
+    ("секунд", "s"), ("сек", "s"), ("с", "s"), ("s", "s"),
+    ("минут", "min"), ("мин", "min"), ("min", "min"),
+    ("час", "h"), ("ч", "h"), ("h", "h"),
+    ("кб", "KB"), ("kb", "KB"), ("мб", "MB"), ("mb", "MB"),
+    ("гб", "GB"), ("gb", "GB"), ("тб", "TB"),
+    ("байт", "B"), ("мм", "mm"), ("см", "cm"), ("км", "km"),
+    ("кг", "kg"), ("м", "m"), ("г", "g"), ("%", "%"), ("°c", "°C"),
+]
+
+BOUND_RE = re.compile(
+    r"\b(?:не\s+(?:более|менее|больше|меньше|позднее|ранее)|"
+    r"как\s+(?:минимум|максимум)|более|менее|больше|меньше)\b",
+    re.IGNORECASE,
+)
+BOUND_CANON = {"не больше": "не более", "не меньше": "не менее",
+               "больше": "более", "меньше": "менее"}
+
+MARKERS = [
+    ("STR110", "отрицания", re.compile(r"\b(?:не|нет|нельзя|запрещено|запрещается|без)\b", re.IGNORECASE)),
+    ("STR111", "обязанности", re.compile(r"\b(?:необходимо|обязательно|должен|должна|должно|должны|требуется|надо|следует)\b", re.IGNORECASE)),
+    ("STR112", "разрешения", re.compile(r"\b(?:можно|разрешено|разрешается|допускается)\b", re.IGNORECASE)),
+    ("STR113", "рекомендации", re.compile(r"\b(?:рекомендуется|рекомендуем|желательно)\b", re.IGNORECASE)),
+    ("STR114", "условия", re.compile(r"\b(?:если|при условии|когда|в случае)\b", re.IGNORECASE)),
+    ("STR115", "ограничения", re.compile(r"\b(?:только|лишь|исключительно)\b", re.IGNORECASE)),
+    ("STR116", "исключения", re.compile(r"\b(?:кроме|за исключением)\b", re.IGNORECASE)),
+    ("STR117", "одновременности", re.compile(r"\b(?:одновременно|удерживая|в то же время)\b", re.IGNORECASE)),
+]
+RESTRICTION_RE = re.compile(r"\b(?:только|лишь|исключительно)\b", re.IGNORECASE)
+
+
+def literal_spans(text: str) -> List[Tuple[int, int]]:
+    """Возвращает диапазоны литералов: код, цитаты, ссылки, пути, ключи задач."""
+    spans = [match.span(1) for match in CODE_SPAN_RE.finditer(text)]
+    for match in QUOTE_LITERAL_RE.finditer(text):
+        for group in range(1, 4):
+            if match.group(group) is not None:
+                spans.append(match.span(group))
+                break
+    for regex in EXTRA_LITERAL_RES:
+        spans.extend(match.span(0) for match in regex.finditer(text))
+    return spans
+
+
+def merged_spans(text: str) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for start, end in sorted(literal_spans(text)):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def mask_literals(text: str) -> str:
+    """Заменяет литералы пробелами: проверки смысла не считают код и цитаты."""
+    chars = list(text)
+    for start, end in merged_spans(text):
+        for index in range(start, end):
+            if chars[index] != "\n":
+                chars[index] = " "
+    return "".join(chars)
+
+
+def literal_counter(text: str) -> Counter:
+    out: Counter = Counter()
+    for start, end in merged_spans(text):
+        value = " ".join(text[start:end].split())
+        if value:
+            out[value] += 1
+    return out
+
+
+def normalize_number(token: str) -> str:
+    token = token.replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    sign = ""
+    if token[:1] in "+-":
+        sign, token = token[0], token[1:]
+    parts = token.split(".")
+    whole = parts[0].lstrip("0") or "0"
+    if len(parts) == 1:
+        return ("-" if sign == "-" else "") + whole
+    frac = ".".join(parts[1:])
+    if len(parts) == 2:
+        frac = frac.rstrip("0")
+    if not frac:
+        return ("-" if sign == "-" else "") + whole
+    return ("-" if sign == "-" else "") + whole + "." + frac
+
+
+def number_counter(text: str) -> Counter:
+    masked = THOUSANDS_RE.sub("", mask_literals(text))
+    return Counter(normalize_number(match.group(0)) for match in NUMBER_RE.finditer(masked))
+
+
+def canon_unit(unit: str) -> str:
+    low = unit.lower().replace("ё", "е")
+    for prefix, canon in UNIT_CANON:
+        if low == prefix or (len(prefix) > 1 and low.startswith(prefix)):
+            return canon
+    return low
+
+
+def quantity_counter(text: str) -> Counter:
+    masked = THOUSANDS_RE.sub("", mask_literals(text))
+    out: Counter = Counter()
+    for match in UNIT_RE.finditer(masked):
+        out[(normalize_number(match.group(1)), canon_unit(match.group(2)))] += 1
+    return out
+
+
+def canon_bound(value: str) -> str:
+    low = " ".join(value.lower().split())
+    return BOUND_CANON.get(low, low)
+
+
+def marker_counters(text: str) -> Dict[str, Counter]:
+    masked = BOUND_RE.sub(lambda m: " " * len(m.group(0)), mask_literals(text))
+    return {rule: Counter(m.group(0).lower() for m in regex.finditer(masked))
+            for rule, _, regex in MARKERS}
+
+
+def restriction_targets(text: str) -> List[Tuple[str, ...]]:
+    masked = mask_literals(text)
+    out = []
+    for match in RESTRICTION_RE.finditer(masked):
+        tail = re.split(r"[.!?;\n]", masked[match.end(): match.end() + 60], maxsplit=1)[0]
+        tail = RESTRICTION_RE.split(tail)[0]
+        words = re.findall(r"[а-яё]+", tail, re.IGNORECASE)[:2]
+        out.append(tuple(word.lower().replace("ё", "е") for word in words))
+    return out
+
+
+def format_counter(counter: Counter, limit: int = 4) -> str:
+    if not counter:
+        return "нет"
+    items = list(counter.items())[:limit]
+    return ", ".join("%s×%d" % (key, count) if count > 1 else str(key) for key, count in items)
+
+
+def compare_texts(before: str, after: str, path: str) -> List[Finding]:
+    """Сравнивает смысловые сигналы исходника и результата.
+
+    Проверка рекомендательная: она сообщает о возможной потере, а не
+    доказывает сохранение смысла.
+    """
+    findings: List[Finding] = []
+
+    def add(rule: str, message: str) -> None:
+        findings.append(Finding(path, None, rule, "warning", "адаптация навыка", message))
+
+    before_literals, after_literals = literal_counter(before), literal_counter(after)
+    lost, added = before_literals - after_literals, after_literals - before_literals
+    if lost or added:
+        parts = []
+        if lost:
+            parts.append("пропало: " + ", ".join("«%s»" % shorten(key, 40) for key in list(lost)[:5]))
+        if added:
+            parts.append("добавилось: " + ", ".join("«%s»" % shorten(key, 40) for key in list(added)[:5]))
+        add("STR101", "Состав технических литералов изменился (%s). Сверьте исходник и результат."
+            % "; ".join(parts))
+
+    before_numbers, after_numbers = number_counter(before), number_counter(after)
+    if before_numbers != after_numbers:
+        parts = []
+        lost, added = before_numbers - after_numbers, after_numbers - before_numbers
+        if lost:
+            parts.append("пропало: " + ", ".join(list(lost)[:5]))
+        if added:
+            parts.append("добавилось: " + ", ".join(list(added)[:5]))
+        add("STR102", "Состав чисел изменился (%s). Проверьте каждое число с его объектом."
+            % "; ".join(parts))
+    else:
+        before_q, after_q = quantity_counter(before), quantity_counter(after)
+        lost_q = before_q - after_q
+        if lost_q:
+            pairs = ["%s %s" % pair for pair in list(lost_q)[:5]]
+            add("STR103", "Число осталось, а единица измерения изменилась: было %s. Сверьте величину."
+                % ", ".join(pairs))
+
+    before_markers, after_markers = marker_counters(before), marker_counters(after)
+    for rule, label, _ in MARKERS:
+        old = sum(before_markers[rule].values())
+        new = sum(after_markers[rule].values())
+        if old != new:
+            add(rule, "Маркеров %s: было %d, стало %d. Сверьте смысл." % (label, old, new))
+
+    before_bounds = Counter(canon_bound(m.group(0)) for m in BOUND_RE.finditer(mask_literals(before)))
+    after_bounds = Counter(canon_bound(m.group(0)) for m in BOUND_RE.finditer(mask_literals(after)))
+    if before_bounds != after_bounds:
+        add("STR118", "Числовая граница изменилась: было %s, стало %s."
+            % (format_counter(before_bounds), format_counter(after_bounds)))
+
+    before_restrictions = Counter(restriction_targets(before))
+    after_restrictions = Counter(restriction_targets(after))
+    if (sum(before_restrictions.values()) == sum(after_restrictions.values())
+            and before_restrictions != after_restrictions):
+        examples = []
+        lost_targets = list(before_restrictions - after_restrictions)
+        added_targets = list(after_restrictions - before_restrictions)
+        if lost_targets:
+            examples.append("было «%s»" % " ".join(lost_targets[0]))
+        if added_targets:
+            examples.append("стало «%s»" % " ".join(added_targets[0]))
+        add("STR120", "Ограничение «только» относится к другим словам: %s. Проверьте объект и условие."
+            % ", ".join(examples))
+
+    return findings
 
 
 # --------------------------------------------------------------------------
@@ -953,7 +1197,8 @@ def suppressed_lines(lines: List[str]) -> Optional[set]:
     return skip
 
 
-def analyse(path: str, linter: Linter, only_comments: Optional[bool]) -> List[Finding]:
+def analyse(path: str, linter: Linter, only_comments: Optional[bool],
+            before_text: Optional[str] = None) -> List[Finding]:
     lines = read_lines(path)
     skip = suppressed_lines(lines)
     if skip is None:
@@ -965,7 +1210,9 @@ def analyse(path: str, linter: Linter, only_comments: Optional[bool]) -> List[Fi
         findings = linter.check_document(path, units, break_lines=True)
     else:
         findings = linter.check_document(path, prepare_markdown(lines))
-    return [f for f in findings if f.line not in skip]
+    if before_text is not None:
+        findings.extend(compare_texts(before_text, "\n".join(lines), path))
+    return [f for f in findings if f.line is None or f.line not in skip]
 
 
 # --------------------------------------------------------------------------
@@ -973,15 +1220,23 @@ def analyse(path: str, linter: Linter, only_comments: Optional[bool]) -> List[Fi
 # --------------------------------------------------------------------------
 
 
+def clause_note(clause: str) -> str:
+    """Пункт ГОСТ или пометка адаптации навыка."""
+    if clause and clause[:1].isdigit():
+        return " (ГОСТ Р 58049-2017, пункт %s)" % clause
+    return " (%s)" % clause
+
+
 def report_text(findings: List[Finding], show_rules: bool) -> str:
     if not findings:
         return "Нарушений не найдено."
     lines = []
     for finding in findings:
+        location = finding.path if finding.line is None else "%s:%d" % (finding.path, finding.line)
         lines.append(
-            "%s:%d: %s [%s] %s (ГОСТ Р 58049-2017, пункт %s)"
-            % (finding.path, finding.line, finding.rule,
-               SEVERITY_RU[finding.severity], finding.message, finding.clause)
+            "%s: %s [%s] %s%s"
+            % (location, finding.rule, SEVERITY_RU[finding.severity],
+               finding.message, clause_note(finding.clause))
         )
         if finding.fragment and finding.fragment not in finding.message:
             lines.append("    → %s" % shorten(finding.fragment))
@@ -1003,7 +1258,8 @@ def report_json(findings: List[Finding]) -> str:
 def list_rules() -> str:
     lines = ["Правила линтера УТР (ГОСТ Р 58049-2017):", ""]
     for rule, severity, clause, title in RULES:
-        lines.append("%s  %-14s п. %-8s %s" % (rule, SEVERITY_RU[severity], clause, title))
+        target = ("п. " + clause) if clause[:1].isdigit() else clause
+        lines.append("%s  %-14s %-16s %s" % (rule, SEVERITY_RU[severity], target, title))
     return "\n".join(lines)
 
 
@@ -1042,8 +1298,10 @@ def run_hook(args) -> int:
 
     lines = ["Русский текст в %s нарушает УТР (ГОСТ Р 58049—2017). Исправьте:" % path]
     for finding in findings[:20]:
-        lines.append("- строка %d, %s (пункт %s): %s"
-                     % (finding.line, finding.rule, finding.clause, finding.message))
+        clause = ("пункт %s" % finding.clause) if finding.clause[:1].isdigit() else finding.clause
+        lines.append("- строка %s, %s (%s): %s"
+                     % (finding.line if finding.line is not None else "—",
+                        finding.rule, clause, finding.message))
     if len(findings) > 20:
         lines.append("- ещё %d находок" % (len(findings) - 20))
     print(json.dumps({
@@ -1070,6 +1328,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-words", type=int, default=20, help="предел слов в предложении (8.2.5.1)")
     parser.add_argument("--max-sentences", type=int, default=6, help="предел предложений в абзаце (8.2.6.2)")
     parser.add_argument("--lexicon", help="файл глоссария проекта в формате JSON (8.1.7)")
+    parser.add_argument("--before", metavar="ФАЙЛ",
+                        help="исходная версия: проверить, что смысл, числа и литералы не потеряны")
     parser.add_argument("--format", choices=["text", "json"], default="text", help="формат вывода")
     parser.add_argument("--fail-on", choices=["error", "warning", "info", "never"], default="error",
                         help="уровень, при котором код возврата равен 1 "
@@ -1091,6 +1351,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.print_help()
         return 0
 
+    before_text = None
+    if args.before:
+        if len(args.paths) != 1 or args.paths[0] == "-":
+            print("Параметр --before требует ровно один файл и не работает со стандартным вводом.",
+                  file=sys.stderr)
+            return 2
+        try:
+            before_text = "\n".join(read_lines(args.before))
+        except OSError as error:
+            print("Файл не прочитан: %s (%s)" % (args.before, error), file=sys.stderr)
+            return 2
+
     glossary = Glossary.load(args.lexicon) if args.lexicon else None
     linter = Linter(mode=args.mode, max_words=args.max_words,
                     max_sentences=args.max_sentences, glossary=glossary)
@@ -1106,7 +1378,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for path in iter_files(args.paths, on_error=note_walk_error):
         try:
-            findings.extend(analyse(path, linter, args.only_comments))
+            findings.extend(analyse(path, linter, args.only_comments, before_text))
         except OSError as error:
             print("Файл не прочитан: %s (%s)" % (path, error), file=sys.stderr)
             read_error = True
@@ -1114,7 +1386,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     findings = dedupe(findings)
     threshold = SEVERITY_ORDER[args.min_severity or "info"]
     findings = [f for f in findings if SEVERITY_ORDER[f.severity] >= threshold]
-    findings.sort(key=lambda f: (f.path, f.line, -SEVERITY_ORDER[f.severity], f.rule))
+    findings.sort(key=lambda f: (f.path, f.line or 0, -SEVERITY_ORDER[f.severity], f.rule))
 
     if args.format == "json":
         print(report_json(findings))

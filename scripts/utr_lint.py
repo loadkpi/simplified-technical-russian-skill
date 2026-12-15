@@ -24,12 +24,13 @@ import argparse
 import json
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 SEVERITY_RU = {"info": "подсказка", "warning": "предупреждение", "error": "ошибка"}
@@ -591,6 +592,10 @@ def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
 # --------------------------------------------------------------------------
 
 
+class GlossaryError(ValueError):
+    """Ошибка конфигурации глоссария: сообщение без traceback."""
+
+
 @dataclass
 class Glossary:
     terms: Dict[str, List[str]] = field(default_factory=dict)
@@ -600,24 +605,51 @@ class Glossary:
 
     @staticmethod
     def load(path: str) -> "Glossary":
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+        """Читает глоссарий. Ошибка конфигурации: GlossaryError, файла: OSError."""
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            try:
+                data = json.load(handle)
+            except ValueError as error:
+                raise GlossaryError("это не JSON: %s" % error) from error
+        if not isinstance(data, dict):
+            raise GlossaryError("ожидается объект JSON, получено: %s" % type(data).__name__)
 
-        def clean(section) -> dict:
-            if not isinstance(section, dict):
+        def clean(name: str) -> dict:
+            section = data.get(name)
+            if section is None:
                 return {}
-            return {k: v for k, v in section.items() if not k.startswith("$")}
+            if not isinstance(section, dict):
+                raise GlossaryError("раздел «%s» должен быть объектом JSON" % name)
+            return {str(k): v for k, v in section.items() if not str(k).startswith("$")}
 
-        allow = []
+        terms = {}
+        for canonical, synonyms in clean("terms").items():
+            values = [synonyms] if isinstance(synonyms, str) else synonyms
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise GlossaryError("синонимы термина «%s»: ожидается строка или список строк"
+                                    % canonical)
+            terms[canonical] = [v for v in values if v.strip()]
+
+        abbreviations = {}
+        for short, full in clean("abbreviations").items():
+            if not isinstance(full, str):
+                raise GlossaryError("расшифровка «%s» должна быть строкой" % short)
+            abbreviations[short] = full
+
+        banned = {}
+        for word, replacement in clean("banned").items():
+            if not isinstance(replacement, str):
+                raise GlossaryError("замена для «%s» должна быть строкой" % word)
+            banned[word] = replacement
+
         allow_section = data.get("allow") or {}
-        if isinstance(allow_section, dict):
-            allow = [w.lower() for w in allow_section.get("words", [])]
-        return Glossary(
-            terms={k: list(v) for k, v in clean(data.get("terms")).items()},
-            abbreviations=clean(data.get("abbreviations")),
-            banned=clean(data.get("banned")),
-            allow=allow,
-        )
+        if not isinstance(allow_section, dict):
+            raise GlossaryError("раздел «allow» должен быть объектом JSON")
+        words = allow_section.get("words", [])
+        if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
+            raise GlossaryError("allow.words: ожидается список строк")
+        allow = [w.lower() for w in words if w.strip()]
+        return Glossary(terms=terms, abbreviations=abbreviations, banned=banned, allow=allow)
 
     def extra_lexicon(self):
         out = []
@@ -1224,17 +1256,36 @@ def iter_files(paths: Sequence[str], on_error=None) -> Iterable[str]:
                 dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}]
                 for name in sorted(files):
                     ext = os.path.splitext(name)[1].lower()
-                    if ext in TEXT_EXT or ext in SOURCE_EXT:
-                        yield os.path.join(root, name)
+                    if ext not in TEXT_EXT and ext not in SOURCE_EXT:
+                        continue
+                    full = os.path.join(root, name)
+                    try:
+                        info = os.lstat(full)
+                    except OSError as error:
+                        if on_error:
+                            on_error(error)
+                        continue
+                    # Только обычные файлы: FIFO, устройства и ссылки пропускаются.
+                    if stat.S_ISREG(info.st_mode):
+                        yield full
         else:
             yield path
 
 
+MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
 def read_lines(path: str) -> List[str]:
+    """Читает текст. Принимает только обычный файл не больше MAX_FILE_BYTES."""
     if path == "-":
-        return sys.stdin.read().splitlines()
+        return sys.stdin.read(MAX_FILE_BYTES).splitlines()
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(0, "не обычный файл", path)
+    if info.st_size > MAX_FILE_BYTES:
+        raise OSError(0, "файл больше %d МБ" % (MAX_FILE_BYTES // (1024 * 1024)), path)
     with open(path, encoding="utf-8", errors="replace") as handle:
-        return handle.read().splitlines()
+        return handle.read(MAX_FILE_BYTES).splitlines()
 
 
 DISABLE_FILE_RE = re.compile(r"utr-lint:\s*disable-file")
@@ -1333,10 +1384,14 @@ def run_hook(args) -> int:
     """
     try:
         payload = json.load(sys.stdin)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
+        return 0
+    if not isinstance(payload, dict):
         return 0
     tool_input = payload.get("tool_input") or {}
     tool_response = payload.get("tool_response") or {}
+    if not isinstance(tool_input, dict) or not isinstance(tool_response, dict):
+        return 0
     path = tool_response.get("filePath") or tool_input.get("file_path")
     if not isinstance(path, str) or not os.path.isfile(path):
         return 0
@@ -1344,7 +1399,10 @@ def run_hook(args) -> int:
     if ext not in TEXT_EXT and ext not in SOURCE_EXT:
         return 0
 
-    glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    try:
+        glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    except (OSError, ValueError):
+        return 0  # хук не должен прерывать ход из-за конфигурации
     linter = Linter(mode="code" if ext in SOURCE_EXT else "docs",
                     max_words=args.max_words, max_sentences=args.max_sentences,
                     glossary=glossary)
@@ -1429,7 +1487,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print("Файл не прочитан: %s (%s)" % (args.before, error), file=sys.stderr)
             return 2
 
-    glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    try:
+        glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    except (OSError, ValueError) as error:
+        print("Глоссарий не прочитан: %s (%s)" % (args.lexicon, error), file=sys.stderr)
+        return 2
     linter = Linter(mode=args.mode, max_words=args.max_words,
                     max_sentences=args.max_sentences, glossary=glossary)
 

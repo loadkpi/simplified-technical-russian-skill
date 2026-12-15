@@ -70,6 +70,87 @@ class MainTest(unittest.TestCase):
         self.assertEqual(result, 0)
 
 
+class InputSafetyTest(unittest.TestCase):
+    """Недоверенный ввод: глоссарий, событие хука, файлы."""
+
+    def _run(self, argv, stdin_text=""):
+        stderr = io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(stdin_text)):
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                result = utr_lint.main(argv)
+        return result, stderr.getvalue()
+
+    def _glossary(self, content):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8",
+                                         delete=False) as handle:
+            handle.write(content)
+        self.addCleanup(os.unlink, handle.name)
+        return handle.name
+
+    def test_glossary_not_object_returns_two(self):
+        path = self._glossary("[]")
+        result, stderr = self._run(["README.md", "--lexicon", path])
+        self.assertEqual(result, 2)
+        self.assertIn("Глоссарий не прочитан", stderr)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_glossary_bad_section_returns_two(self):
+        path = self._glossary('{"terms": {"БД": 5}}')
+        result, stderr = self._run(["README.md", "--lexicon", path])
+        self.assertEqual(result, 2)
+        self.assertIn("синонимы термина", stderr)
+
+    def test_glossary_broken_json_returns_two(self):
+        path = self._glossary("{")
+        result, stderr = self._run(["README.md", "--lexicon", path])
+        self.assertEqual(result, 2)
+        self.assertNotIn("Traceback", stderr)
+
+    def test_glossary_string_term_is_one_synonym(self):
+        glossary = utr_lint.Glossary.load(self._glossary('{"terms": {"сервер": "сервак"}}'))
+        self.assertEqual(glossary.terms, {"сервер": ["сервак"]})
+
+    def test_glossary_empty_allow_dropped(self):
+        glossary = utr_lint.Glossary.load(self._glossary('{"allow": {"words": ["", "кэш"]}}'))
+        self.assertEqual(glossary.allow, ["кэш"])
+
+    def test_hook_list_payload_is_silent(self):
+        self.assertEqual(self._run(["--hook"], "[]")[0], 0)
+
+    def test_hook_null_payload_is_silent(self):
+        self.assertEqual(self._run(["--hook"], "null")[0], 0)
+
+    def test_hook_string_tool_input_is_silent(self):
+        self.assertEqual(self._run(["--hook"], '{"tool_input": "x"}')[0], 0)
+
+    @unittest.skipIf(os.name != "posix", "нужен POSIX для mkfifo")
+    def test_directory_skips_fifo(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkfifo(os.path.join(root, "pipe.md"))
+            with open(os.path.join(root, "doc.md"), "w", encoding="utf-8") as handle:
+                handle.write("Текст.\n")
+            self.assertEqual(list(utr_lint.iter_files([root])),
+                             [os.path.join(root, "doc.md")])
+
+    @unittest.skipIf(os.name != "posix", "нужны символьные ссылки POSIX")
+    def test_directory_skips_symlink(self):
+        with tempfile.TemporaryDirectory() as root:
+            target = os.path.join(root, "real.md")
+            with open(target, "w", encoding="utf-8") as handle:
+                handle.write("Текст.\n")
+            os.symlink(target, os.path.join(root, "link.md"))
+            self.assertEqual(list(utr_lint.iter_files([root])), [target])
+
+    def test_oversized_file_returns_two(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".md", encoding="utf-8") as handle:
+            handle.write("Текст.\n" * 100)
+            handle.flush()
+            with mock.patch.object(utr_lint, "MAX_FILE_BYTES", 10):
+                result, stderr = self._run([handle.name, "--fail-on", "never"])
+        self.assertEqual(result, 2)
+        self.assertIn("файл больше", stderr)
+
+
 class ReportModeTest(unittest.TestCase):
     """Отчёт о работе: краткое причастие сообщает результат (8.2.3.13 про инструкции)."""
 

@@ -151,6 +151,44 @@ class InputSafetyTest(unittest.TestCase):
         self.assertIn("файл больше", stderr)
 
 
+class PerformanceTest(unittest.TestCase):
+    """Защита от возврата квадратичных мест."""
+
+    def test_prepare_markdown_stays_linear(self):
+        start = time.monotonic()
+        utr_lint.prepare_markdown(["<!--" * 16000])
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_html_comment_and_link_stripped(self):
+        units = utr_lint.prepare_markdown(["Текст <!-- скрыто --> и [ссылка](https://e)."])
+        self.assertEqual(units[0][1], "Текст   и ссылка.")
+
+    def test_line_at_is_logarithmic(self):
+        offsets = [(i * 10, i + 1) for i in range(20000)]
+        start = time.monotonic()
+        for position in range(0, 200000, 10):
+            utr_lint.line_at(offsets, position, 1)
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_line_at_returns_previous_line(self):
+        offsets = [(0, 1), (10, 2), (25, 5)]
+        self.assertEqual(utr_lint.line_at(offsets, 0, 9), 1)
+        self.assertEqual(utr_lint.line_at(offsets, 12, 9), 2)
+        self.assertEqual(utr_lint.line_at(offsets, 30, 9), 5)
+
+    def test_lexicon_prefilter_keeps_findings(self):
+        sentences = ["Проверьте файл.", "Осуществите проверку.",
+                     "В настоящее время сервис работает.", "Кэш очищен."]
+        linter = utr_lint.Linter()
+        with_filter = [f.rule for s in sentences
+                       for f in linter.check_document("x.md", [(1, s, True)])]
+        linter.lexicon_prefilter = None
+        without = [f.rule for s in sentences
+                   for f in linter.check_document("x.md", [(1, s, True)])]
+        self.assertEqual(sorted(with_filter), sorted(without))
+        self.assertTrue(with_filter)
+
+
 class CleanlinessTest(unittest.TestCase):
     """Поздние проверки, которые раньше молчали или указывали не ту строку."""
 

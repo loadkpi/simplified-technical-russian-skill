@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -30,7 +31,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 SEVERITY_RU = {"info": "подсказка", "warning": "предупреждение", "error": "ошибка"}
@@ -534,13 +535,57 @@ def extract_comments(lines: List[str], ext: str) -> List[Tuple[int, str]]:
 
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
-LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 URL_RE = re.compile(r"https?://\S+")
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
 LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 TABLE_RE = re.compile(r"^\s*\|")
 TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
+
+
+def strip_html_comments(line: str) -> str:
+    """Убирает комментарии <!-- ... --> без шаблона с .*? (он квадратичен)."""
+    if "<!--" not in line:
+        return line
+    parts = []
+    position = 0
+    while True:
+        start = line.find("<!--", position)
+        if start < 0:
+            break
+        end = line.find("-->", start + 4)
+        if end < 0:
+            break
+        parts.append(line[position:start])
+        parts.append(" ")
+        position = end + 3
+    parts.append(line[position:])
+    return "".join(parts)
+
+
+def strip_links(line: str) -> str:
+    """Заменяет [текст](адрес) на текст без шаблона с [^\]]* (он квадратичен)."""
+    if "](" not in line:
+        return line
+    parts = []
+    position = 0
+    while True:
+        start = line.find("[", position)
+        if start < 0:
+            break
+        close = line.find("]", start + 1)
+        if close < 0:
+            break
+        if not line.startswith("(", close + 1):
+            position = close + 1
+            continue
+        end = line.find(")", close + 2)
+        if end < 0:
+            break
+        parts.append(line[position:start])
+        parts.append(line[start + 1:close])
+        position = end + 1
+    parts.append(line[position:])
+    return "".join(parts)
 
 
 def frontmatter_end(lines: List[str]) -> int:
@@ -584,8 +629,8 @@ def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
         if LIST_MARKER_RE.match(line) or HEADING_RE.match(line):
             # Пункт списка и заголовок начинают новый блок.
             out.append((number, "", False))
-        text = HTML_COMMENT_RE.sub(" ", line)
-        text = LINK_RE.sub(r"\1", text)
+        text = strip_html_comments(line)
+        text = strip_links(text)
         text = URL_RE.sub("ССЫЛКАКОД", text)
         text = INLINE_CODE_RE.sub("КОД", text)
         text = HEADING_RE.sub("", text)
@@ -704,6 +749,11 @@ class Linter:
         self.lexicon = list(LEXICON) + self.glossary.extra_lexicon()
         if mode == "docs":
             self.lexicon += UI_LEXICON
+        self.lexicon_prefilter = (
+            re.compile("|".join("(?:%s)" % pattern.pattern for pattern, _, _, _, _ in self.lexicon),
+                       re.IGNORECASE)
+            if self.lexicon else None
+        )
         self.allow_re = (
             re.compile(r"\b(?:%s)\b" % "|".join(re.escape(w) for w in self.glossary.allow))
             if self.glossary.allow else None
@@ -791,11 +841,13 @@ class Linter:
                      "Перечисление внутри предложения. Оформите вертикальным маркированным списком.",
                      shorten(sentence))
 
-        for pattern, replacement, rule, clause, severity in self.lexicon:
-            match = pattern.search(sentence)
-            if match:
-                self.add(out, path, line, rule, severity, clause,
-                         "«%s» → %s" % (match.group(0), replacement), match.group(0), replacement)
+        if self.lexicon_prefilter is None or self.lexicon_prefilter.search(sentence):
+            # Один общий шаблон отсекает предложения без единого совпадения.
+            for pattern, replacement, rule, clause, severity in self.lexicon:
+                match = pattern.search(sentence)
+                if match:
+                    self.add(out, path, line, rule, severity, clause,
+                             "«%s» → %s" % (match.group(0), replacement), match.group(0), replacement)
 
     def check_noun_chain(self, out: List[Finding], path: str, line: int, sentence: str) -> None:
         run: List[str] = []
@@ -888,6 +940,8 @@ class Linter:
     def check_lexicon_only(self, out: List[Finding], path: str, line: int, sentence: str) -> None:
         if not CYRILLIC.search(sentence):
             return
+        if self.lexicon_prefilter is not None and not self.lexicon_prefilter.search(sentence):
+            return
         for pattern, replacement, rule, clause, severity in self.lexicon:
             match = pattern.search(sentence)
             if match:
@@ -943,13 +997,9 @@ def build_block(items: List[Tuple[int, str]], break_lines: bool):
 
 
 def line_at(offsets: List[Tuple[int, int]], position: int, default: int) -> int:
-    line = default
-    for start, number in offsets:
-        if start <= position:
-            line = number
-        else:
-            break
-    return line
+    """Номер строки по смещению. offsets идут по возрастанию: двоичный поиск."""
+    index = bisect.bisect_right(offsets, (position, float("inf"))) - 1
+    return offsets[index][1] if index >= 0 else default
 
 
 def dedupe(findings: List[Finding]) -> List[Finding]:

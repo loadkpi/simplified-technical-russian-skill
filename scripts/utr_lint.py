@@ -30,7 +30,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 SEVERITY_RU = {"info": "подсказка", "warning": "предупреждение", "error": "ошибка"}
@@ -543,6 +543,20 @@ TABLE_RE = re.compile(r"^\s*\|")
 TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
 
 
+def frontmatter_end(lines: List[str]) -> int:
+    """Номер строки закрывающего маркера frontmatter или 0.
+
+    Первая `---` без ключей внутри — горизонтальная линия Markdown, а не
+    заголовок: иначе весь текст после неё молча выпадал из проверки.
+    """
+    if not lines or lines[0].strip() != "---":
+        return 0
+    for index in range(1, min(len(lines), 200)):
+        if lines[index].strip() in ("---", "..."):
+            return index + 1 if any(":" in row for row in lines[1:index]) else 0
+    return 0
+
+
 def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
     """Возвращает список (номер строки, текст, это_проза).
 
@@ -551,16 +565,10 @@ def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
     """
     out: List[Tuple[int, str, bool]] = []
     in_fence = False
-    in_frontmatter = False
+    front_end = frontmatter_end(lines)
     for number, raw in enumerate(lines, start=1):
         line = raw.rstrip("\n")
-        if number == 1 and line.strip() == "---":
-            in_frontmatter = True
-            out.append((number, "", False))
-            continue
-        if in_frontmatter:
-            if line.strip() in ("---", "..."):
-                in_frontmatter = False
+        if front_end and number <= front_end:
             out.append((number, "", False))
             continue
         if FENCE_RE.match(line):
@@ -682,6 +690,10 @@ class Glossary:
 # --------------------------------------------------------------------------
 
 
+# Allow-список глоссария относится к лексике, но не к длине предложения и абзаца.
+ALLOWABLE_RULES = frozenset({"STR040", "STR041", "STR042", "STR043", "STR051", "STR060"})
+
+
 class Linter:
     def __init__(self, mode: str = "docs", max_words: int = 20, max_sentences: int = 6,
                  glossary: Optional[Glossary] = None):
@@ -692,16 +704,21 @@ class Linter:
         self.lexicon = list(LEXICON) + self.glossary.extra_lexicon()
         if mode == "docs":
             self.lexicon += UI_LEXICON
+        self.allow_re = (
+            re.compile(r"\b(?:%s)\b" % "|".join(re.escape(w) for w in self.glossary.allow))
+            if self.glossary.allow else None
+        )
 
     # -- вспомогательное ---------------------------------------------------
 
-    def allowed(self, fragment: str) -> bool:
-        low = fragment.lower()
-        return any(word in low for word in self.glossary.allow)
+    def allowed(self, rule: str, fragment: str) -> bool:
+        if rule not in ALLOWABLE_RULES or self.allow_re is None:
+            return False
+        return bool(self.allow_re.search(fragment.lower()))
 
     def add(self, out: List[Finding], path: str, line: int, rule: str, severity: str,
             clause: str, message: str, fragment: str = "", suggestion: str = "") -> None:
-        if fragment and self.allowed(fragment):
+        if fragment and self.allowed(rule, fragment):
             return
         out.append(Finding(path, line, rule, severity, clause, message, fragment.strip(), suggestion))
 
@@ -881,6 +898,11 @@ class Linter:
         out: List[Finding] = []
         if not self.glossary.abbreviations:
             return out
+        starts: List[Tuple[int, int]] = []
+        position = 0
+        for number, text, _ in units:
+            starts.append((position, number))
+            position += len(text) + 1
         joined = "\n".join(text for _, text, _ in units)
         for abbreviation, full in self.glossary.abbreviations.items():
             match = re.search(r"\b%s\b" % re.escape(abbreviation), joined)
@@ -890,7 +912,7 @@ class Linter:
             first_word = full.split()[0] if full.split() else full
             if first_word.lower() in head.lower():
                 continue
-            line = joined.count("\n", 0, match.start()) + 1
+            line = line_at(starts, match.start(), starts[0][1] if starts else 1)
             self.add(out, path, line, "STR061", "info", "8.2.3.8",
                      "Сокращение «%s» встречается без расшифровки. Приведите полную форму: %s."
                      % (abbreviation, full), abbreviation)
@@ -1293,12 +1315,24 @@ DISABLE_NEXT_RE = re.compile(r"utr-lint:\s*disable-next-line")
 DISABLE_LINE_RE = re.compile(r"utr-lint:\s*disable\b(?!-)")
 
 
+def prose_lines(lines: List[str]) -> Iterable[Tuple[int, str]]:
+    """Строки вне блоков кода: пример в ограде не считается маркером."""
+    in_fence = False
+    for number, line in enumerate(lines, start=1):
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            yield number, line
+
+
 def suppressed_lines(lines: List[str]) -> Optional[set]:
     """Возвращает номера подавленных строк. None означает «пропустить файл»."""
-    if any(DISABLE_FILE_RE.search(line) for line in lines[:30]):
+    content = list(prose_lines(lines))
+    if any(DISABLE_FILE_RE.search(line) for _, line in content):
         return None
     skip = set()
-    for number, line in enumerate(lines, start=1):
+    for number, line in content:
         if DISABLE_NEXT_RE.search(line):
             skip.add(number + 1)
         elif DISABLE_LINE_RE.search(line):

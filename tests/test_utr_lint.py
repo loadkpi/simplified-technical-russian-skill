@@ -151,6 +151,53 @@ class InputSafetyTest(unittest.TestCase):
         self.assertIn("файл больше", stderr)
 
 
+class CleanlinessTest(unittest.TestCase):
+    """Поздние проверки, которые раньше молчали или указывали не ту строку."""
+
+    def _codes(self, text, linter=None):
+        linter = linter or utr_lint.Linter()
+        return [f for f in linter.check_document("x.md", utr_lint.prepare_markdown(text.splitlines()))]
+
+    def test_allow_does_not_silence_sentence_length(self):
+        glossary = utr_lint.Glossary(allow=["кэш"])
+        long_text = "Кэш " + "слово " * 24 + "конец."
+        rules = {f.rule for f in self._codes(long_text, utr_lint.Linter(glossary=glossary))}
+        self.assertIn("STR001", rules)
+
+    def test_allow_matches_whole_word_only(self):
+        glossary = utr_lint.Glossary(allow=["код"], banned={"кодекс": "свод законов"})
+        rules = {f.rule for f in self._codes("Проверьте кодекс.", utr_lint.Linter(glossary=glossary))}
+        self.assertIn("STR041", rules)
+
+    def test_allow_still_silences_lexical_rule(self):
+        glossary = utr_lint.Glossary(allow=["кэш"], banned={"кэш": "хранилище"})
+        self.assertEqual(self._codes("Проверьте кэш.", utr_lint.Linter(glossary=glossary)), [])
+
+    def test_abbreviation_line_follows_source_lines(self):
+        glossary = utr_lint.Glossary(abbreviations={"SLA": "соглашение об уровне сервиса"})
+        linter = utr_lint.Linter(glossary=glossary)
+        units = [(number, text, True) for number, text in
+                 utr_lint.extract_comments(["# строка", "", "# ещё", "", "", "# SLA это плохо"], ".py")]
+        findings = linter.check_abbreviations("a.py", units)
+        self.assertEqual([f.line for f in findings], [6])
+
+    def test_disable_file_works_after_thirty_lines(self):
+        lines = ["Текст %d." % i for i in range(35)] + ["utr-lint: disable-file"]
+        self.assertIsNone(utr_lint.suppressed_lines(lines))
+
+    def test_disable_marker_in_code_block_ignored(self):
+        lines = ["```markdown", "<!-- utr-lint: disable-file -->", "```", "Текст."]
+        self.assertEqual(utr_lint.suppressed_lines(lines), set())
+
+    def test_horizontal_rule_is_not_frontmatter(self):
+        units = utr_lint.prepare_markdown(["---", "", "Данный текст.", "", "---", "", "Конец."])
+        self.assertIn("Данный текст.", [text for _, text, _ in units])
+
+    def test_real_frontmatter_skipped(self):
+        units = utr_lint.prepare_markdown(["---", "name: skill", "version: 1", "---", "Текст."])
+        self.assertEqual([text for _, text, _ in units if text], ["Текст."])
+
+
 class ReportModeTest(unittest.TestCase):
     """Отчёт о работе: краткое причастие сообщает результат (8.2.3.13 про инструкции)."""
 

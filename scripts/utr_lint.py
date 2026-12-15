@@ -21,14 +21,17 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
+import stat
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
-VERSION = "1.1.0"
+VERSION = "1.2.4"
 
 SEVERITY_ORDER = {"info": 0, "warning": 1, "error": 2}
 SEVERITY_RU = {"info": "подсказка", "warning": "предупреждение", "error": "ошибка"}
@@ -42,7 +45,7 @@ SEVERITY_RU = {"info": "подсказка", "warning": "предупрежде�
 @dataclass
 class Finding:
     path: str
-    line: int
+    line: Optional[int]
     rule: str
     severity: str
     clause: str
@@ -82,6 +85,19 @@ RULES = [
     ("STR051", "info", "8.2.3.18", "Слово-указатель элемента интерфейса"),
     ("STR060", "warning", "8.2.3.7", "Синоним вместо канонического термина глоссария"),
     ("STR061", "info", "8.2.3.8", "Сокращение без расшифровки при первом употреблении"),
+    ("STR101", "warning", "адаптация навыка", "Изменился состав технических литералов"),
+    ("STR102", "warning", "адаптация навыка", "Изменился состав чисел"),
+    ("STR103", "warning", "адаптация навыка", "Изменилась единица измерения при числе"),
+    ("STR110", "warning", "адаптация навыка", "Изменилось число маркеров отрицания"),
+    ("STR111", "warning", "адаптация навыка", "Изменилось число маркеров обязанности"),
+    ("STR112", "warning", "адаптация навыка", "Изменилось число маркеров разрешения"),
+    ("STR113", "warning", "адаптация навыка", "Изменилось число маркеров рекомендации"),
+    ("STR114", "warning", "адаптация навыка", "Изменилось число маркеров условия"),
+    ("STR115", "warning", "адаптация навыка", "Изменилось число ограничений «только»"),
+    ("STR116", "warning", "адаптация навыка", "Изменилось число исключений"),
+    ("STR117", "warning", "адаптация навыка", "Изменилось число маркеров одновременности"),
+    ("STR118", "warning", "адаптация навыка", "Изменилась числовая граница"),
+    ("STR120", "warning", "адаптация навыка", "Изменился объект ограничения «только»"),
 ]
 
 
@@ -519,13 +535,71 @@ def extract_comments(lines: List[str], ext: str) -> List[Tuple[int, str]]:
 
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
 INLINE_CODE_RE = re.compile(r"`[^`]*`")
-LINK_RE = re.compile(r"!?\[([^\]]*)\]\([^)]*\)")
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 URL_RE = re.compile(r"https?://\S+")
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
 LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 TABLE_RE = re.compile(r"^\s*\|")
 TABLE_SEP_RE = re.compile(r"^\s*\|?[\s:|-]+\|[\s:|-]*$")
+
+
+def strip_html_comments(line: str) -> str:
+    """Убирает комментарии <!-- ... --> без шаблона с .*? (он квадратичен)."""
+    if "<!--" not in line:
+        return line
+    parts = []
+    position = 0
+    while True:
+        start = line.find("<!--", position)
+        if start < 0:
+            break
+        end = line.find("-->", start + 4)
+        if end < 0:
+            break
+        parts.append(line[position:start])
+        parts.append(" ")
+        position = end + 3
+    parts.append(line[position:])
+    return "".join(parts)
+
+
+def strip_links(line: str) -> str:
+    """Заменяет [текст](адрес) на текст без шаблона с [^\]]* (он квадратичен)."""
+    if "](" not in line:
+        return line
+    parts = []
+    position = 0
+    while True:
+        start = line.find("[", position)
+        if start < 0:
+            break
+        close = line.find("]", start + 1)
+        if close < 0:
+            break
+        if not line.startswith("(", close + 1):
+            position = close + 1
+            continue
+        end = line.find(")", close + 2)
+        if end < 0:
+            break
+        parts.append(line[position:start])
+        parts.append(line[start + 1:close])
+        position = end + 1
+    parts.append(line[position:])
+    return "".join(parts)
+
+
+def frontmatter_end(lines: List[str]) -> int:
+    """Номер строки закрывающего маркера frontmatter или 0.
+
+    Первая `---` без ключей внутри — горизонтальная линия Markdown, а не
+    заголовок: иначе весь текст после неё молча выпадал из проверки.
+    """
+    if not lines or lines[0].strip() != "---":
+        return 0
+    for index in range(1, min(len(lines), 200)):
+        if lines[index].strip() in ("---", "..."):
+            return index + 1 if any(":" in row for row in lines[1:index]) else 0
+    return 0
 
 
 def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
@@ -536,16 +610,10 @@ def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
     """
     out: List[Tuple[int, str, bool]] = []
     in_fence = False
-    in_frontmatter = False
+    front_end = frontmatter_end(lines)
     for number, raw in enumerate(lines, start=1):
         line = raw.rstrip("\n")
-        if number == 1 and line.strip() == "---":
-            in_frontmatter = True
-            out.append((number, "", False))
-            continue
-        if in_frontmatter:
-            if line.strip() in ("---", "..."):
-                in_frontmatter = False
+        if front_end and number <= front_end:
             out.append((number, "", False))
             continue
         if FENCE_RE.match(line):
@@ -561,8 +629,8 @@ def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
         if LIST_MARKER_RE.match(line) or HEADING_RE.match(line):
             # Пункт списка и заголовок начинают новый блок.
             out.append((number, "", False))
-        text = HTML_COMMENT_RE.sub(" ", line)
-        text = LINK_RE.sub(r"\1", text)
+        text = strip_html_comments(line)
+        text = strip_links(text)
         text = URL_RE.sub("ССЫЛКАКОД", text)
         text = INLINE_CODE_RE.sub("КОД", text)
         text = HEADING_RE.sub("", text)
@@ -577,6 +645,10 @@ def prepare_markdown(lines: List[str]) -> List[Tuple[int, str, bool]]:
 # --------------------------------------------------------------------------
 
 
+class GlossaryError(ValueError):
+    """Ошибка конфигурации глоссария: сообщение без traceback."""
+
+
 @dataclass
 class Glossary:
     terms: Dict[str, List[str]] = field(default_factory=dict)
@@ -586,24 +658,51 @@ class Glossary:
 
     @staticmethod
     def load(path: str) -> "Glossary":
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
+        """Читает глоссарий. Ошибка конфигурации: GlossaryError, файла: OSError."""
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            try:
+                data = json.load(handle)
+            except ValueError as error:
+                raise GlossaryError("это не JSON: %s" % error) from error
+        if not isinstance(data, dict):
+            raise GlossaryError("ожидается объект JSON, получено: %s" % type(data).__name__)
 
-        def clean(section) -> dict:
-            if not isinstance(section, dict):
+        def clean(name: str) -> dict:
+            section = data.get(name)
+            if section is None:
                 return {}
-            return {k: v for k, v in section.items() if not k.startswith("$")}
+            if not isinstance(section, dict):
+                raise GlossaryError("раздел «%s» должен быть объектом JSON" % name)
+            return {str(k): v for k, v in section.items() if not str(k).startswith("$")}
 
-        allow = []
+        terms = {}
+        for canonical, synonyms in clean("terms").items():
+            values = [synonyms] if isinstance(synonyms, str) else synonyms
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise GlossaryError("синонимы термина «%s»: ожидается строка или список строк"
+                                    % canonical)
+            terms[canonical] = [v for v in values if v.strip()]
+
+        abbreviations = {}
+        for short, full in clean("abbreviations").items():
+            if not isinstance(full, str):
+                raise GlossaryError("расшифровка «%s» должна быть строкой" % short)
+            abbreviations[short] = full
+
+        banned = {}
+        for word, replacement in clean("banned").items():
+            if not isinstance(replacement, str):
+                raise GlossaryError("замена для «%s» должна быть строкой" % word)
+            banned[word] = replacement
+
         allow_section = data.get("allow") or {}
-        if isinstance(allow_section, dict):
-            allow = [w.lower() for w in allow_section.get("words", [])]
-        return Glossary(
-            terms={k: list(v) for k, v in clean(data.get("terms")).items()},
-            abbreviations=clean(data.get("abbreviations")),
-            banned=clean(data.get("banned")),
-            allow=allow,
-        )
+        if not isinstance(allow_section, dict):
+            raise GlossaryError("раздел «allow» должен быть объектом JSON")
+        words = allow_section.get("words", [])
+        if not isinstance(words, list) or not all(isinstance(w, str) for w in words):
+            raise GlossaryError("allow.words: ожидается список строк")
+        allow = [w.lower() for w in words if w.strip()]
+        return Glossary(terms=terms, abbreviations=abbreviations, banned=banned, allow=allow)
 
     def extra_lexicon(self):
         out = []
@@ -636,6 +735,10 @@ class Glossary:
 # --------------------------------------------------------------------------
 
 
+# Allow-список глоссария относится к лексике, но не к длине предложения и абзаца.
+ALLOWABLE_RULES = frozenset({"STR040", "STR041", "STR042", "STR043", "STR051", "STR060"})
+
+
 class Linter:
     def __init__(self, mode: str = "docs", max_words: int = 20, max_sentences: int = 6,
                  glossary: Optional[Glossary] = None):
@@ -646,16 +749,26 @@ class Linter:
         self.lexicon = list(LEXICON) + self.glossary.extra_lexicon()
         if mode == "docs":
             self.lexicon += UI_LEXICON
+        self.lexicon_prefilter = (
+            re.compile("|".join("(?:%s)" % pattern.pattern for pattern, _, _, _, _ in self.lexicon),
+                       re.IGNORECASE)
+            if self.lexicon else None
+        )
+        self.allow_re = (
+            re.compile(r"\b(?:%s)\b" % "|".join(re.escape(w) for w in self.glossary.allow))
+            if self.glossary.allow else None
+        )
 
     # -- вспомогательное ---------------------------------------------------
 
-    def allowed(self, fragment: str) -> bool:
-        low = fragment.lower()
-        return any(word in low for word in self.glossary.allow)
+    def allowed(self, rule: str, fragment: str) -> bool:
+        if rule not in ALLOWABLE_RULES or self.allow_re is None:
+            return False
+        return bool(self.allow_re.search(fragment.lower()))
 
     def add(self, out: List[Finding], path: str, line: int, rule: str, severity: str,
             clause: str, message: str, fragment: str = "", suggestion: str = "") -> None:
-        if fragment and self.allowed(fragment):
+        if fragment and self.allowed(rule, fragment):
             return
         out.append(Finding(path, line, rule, severity, clause, message, fragment.strip(), suggestion))
 
@@ -728,11 +841,13 @@ class Linter:
                      "Перечисление внутри предложения. Оформите вертикальным маркированным списком.",
                      shorten(sentence))
 
-        for pattern, replacement, rule, clause, severity in self.lexicon:
-            match = pattern.search(sentence)
-            if match:
-                self.add(out, path, line, rule, severity, clause,
-                         "«%s» → %s" % (match.group(0), replacement), match.group(0), replacement)
+        if self.lexicon_prefilter is None or self.lexicon_prefilter.search(sentence):
+            # Один общий шаблон отсекает предложения без единого совпадения.
+            for pattern, replacement, rule, clause, severity in self.lexicon:
+                match = pattern.search(sentence)
+                if match:
+                    self.add(out, path, line, rule, severity, clause,
+                             "«%s» → %s" % (match.group(0), replacement), match.group(0), replacement)
 
     def check_noun_chain(self, out: List[Finding], path: str, line: int, sentence: str) -> None:
         run: List[str] = []
@@ -825,6 +940,8 @@ class Linter:
     def check_lexicon_only(self, out: List[Finding], path: str, line: int, sentence: str) -> None:
         if not CYRILLIC.search(sentence):
             return
+        if self.lexicon_prefilter is not None and not self.lexicon_prefilter.search(sentence):
+            return
         for pattern, replacement, rule, clause, severity in self.lexicon:
             match = pattern.search(sentence)
             if match:
@@ -835,6 +952,11 @@ class Linter:
         out: List[Finding] = []
         if not self.glossary.abbreviations:
             return out
+        starts: List[Tuple[int, int]] = []
+        position = 0
+        for number, text, _ in units:
+            starts.append((position, number))
+            position += len(text) + 1
         joined = "\n".join(text for _, text, _ in units)
         for abbreviation, full in self.glossary.abbreviations.items():
             match = re.search(r"\b%s\b" % re.escape(abbreviation), joined)
@@ -844,7 +966,7 @@ class Linter:
             first_word = full.split()[0] if full.split() else full
             if first_word.lower() in head.lower():
                 continue
-            line = joined.count("\n", 0, match.start()) + 1
+            line = line_at(starts, match.start(), starts[0][1] if starts else 1)
             self.add(out, path, line, "STR061", "info", "8.2.3.8",
                      "Сокращение «%s» встречается без расшифровки. Приведите полную форму: %s."
                      % (abbreviation, full), abbreviation)
@@ -875,18 +997,14 @@ def build_block(items: List[Tuple[int, str]], break_lines: bool):
 
 
 def line_at(offsets: List[Tuple[int, int]], position: int, default: int) -> int:
-    line = default
-    for start, number in offsets:
-        if start <= position:
-            line = number
-        else:
-            break
-    return line
+    """Номер строки по смещению. offsets идут по возрастанию: двоичный поиск."""
+    index = bisect.bisect_right(offsets, (position, float("inf"))) - 1
+    return offsets[index][1] if index >= 0 else default
 
 
 def dedupe(findings: List[Finding]) -> List[Finding]:
     """Убирает повторы. Один фрагмент в одной строке даёт одну находку."""
-    findings = sorted(findings, key=lambda f: (f.path, f.line, f.rule))
+    findings = sorted(findings, key=lambda f: (f.path, f.line or 0, f.rule))
     seen = set()
     out = []
     for finding in findings:
@@ -907,6 +1025,294 @@ def shorten(text: str, limit: int = 90) -> str:
 
 
 # --------------------------------------------------------------------------
+# Сравнение исходника и результата (--before)
+# --------------------------------------------------------------------------
+
+CODE_SPAN_RE = re.compile(r"(?<!`)`{1,8}([^`\n]+?)(?<!`)`{1,8}(?!`)")
+QUOTE_LITERAL_RE = re.compile(r"«([^«»\n]+)»|“([^“”\n]+)”|\"([^\"\n]{1,120})\"")
+URL_LITERAL_RE = re.compile(r"https?://[^\s<>«»`]+")
+PATH_LITERAL_RE = re.compile(r"(?<![\w.-])(?:/|\./|\.\./)[\w./-]+")
+KEY_LITERAL_RE = re.compile(r"\b[A-Z][A-Z0-9]+-\d+\b")
+EXTRA_LITERAL_RES = (URL_LITERAL_RE, PATH_LITERAL_RE, KEY_LITERAL_RE)
+
+NUMBER_RE = re.compile(r"(?<![\w])[+-]?\d+(?:[.,]\d+){0,3}")
+THOUSANDS_RE = re.compile(r"(?<=\d)[ \u00a0](?=\d{3}\b)")
+UNIT_RE = re.compile(
+    r"(?<![\w])([+-]?\d+(?:[.,]\d+){0,3})\s*"
+    r"(миллисекунд[а-яё]*|мс|секунд[а-яё]*|сек|с|минут[а-яё]*|мин|час[а-яё]*|ч|"
+    r"терабайт[а-яё]*|гигабайт[а-яё]*|мегабайт[а-яё]*|килобайт[а-яё]*|байт[а-яё]*|тб|гб|мб|кб|"
+    r"миллиметр[а-яё]*|сантиметр[а-яё]*|километр[а-яё]*|метр[а-яё]*|мм|см|км|м|"
+    r"килограмм[а-яё]*|грамм[а-яё]*|кг|г|год[а-яё]*|%|°c|ms|s|min|h|kb|mb|gb)(?!\w)",
+    re.IGNORECASE,
+)
+UNIT_CANON = [
+    ("миллисекунд", "ms"), ("мс", "ms"), ("ms", "ms"),
+    ("секунд", "s"), ("сек", "s"), ("с", "s"), ("s", "s"),
+    ("минут", "min"), ("мин", "min"), ("min", "min"),
+    ("час", "h"), ("ч", "h"), ("h", "h"),
+    ("терабайт", "TB"), ("тб", "TB"),
+    ("гигабайт", "GB"), ("гб", "GB"), ("gb", "GB"),
+    ("мегабайт", "MB"), ("мб", "MB"), ("mb", "MB"),
+    ("килобайт", "KB"), ("кб", "KB"), ("kb", "KB"),
+    ("байт", "B"),
+    ("миллиметр", "mm"), ("мм", "mm"),
+    ("сантиметр", "cm"), ("см", "cm"),
+    ("километр", "km"), ("км", "km"),
+    ("метр", "m"), ("м", "m"),
+    ("килограмм", "kg"), ("кг", "kg"),
+    ("грамм", "g"), ("г", "g"),
+    ("год", "year"), ("%", "%"), ("°c", "°C"),
+]
+
+BOUND_RE = re.compile(
+    r"\b(?:не\s+(?:более|менее|больше|меньше|позднее|ранее)|"
+    r"как\s+(?:минимум|максимум)|более|менее|больше|меньше)\b",
+    re.IGNORECASE,
+)
+BOUND_CANON = {"не больше": "не более", "не меньше": "не менее",
+               "больше": "более", "меньше": "менее"}
+
+MARKERS = [
+    ("STR110", "отрицания", re.compile(r"\b(?:не|нет|нельзя|запрещено|запрещается|без)\b", re.IGNORECASE)),
+    ("STR111", "обязанности", re.compile(r"\b(?:необходимо|обязательно|должен|должна|должно|должны|требуется|надо|следует)\b", re.IGNORECASE)),
+    ("STR112", "разрешения", re.compile(r"\b(?:можно|разрешено|разрешается|допускается)\b", re.IGNORECASE)),
+    ("STR113", "рекомендации", re.compile(r"\b(?:рекомендуется|рекомендуем|желательно)\b", re.IGNORECASE)),
+    ("STR114", "условия", re.compile(r"\b(?:если|при условии|когда|в случае)\b", re.IGNORECASE)),
+    ("STR115", "ограничения", re.compile(r"\b(?:только|лишь|исключительно)\b", re.IGNORECASE)),
+    ("STR116", "исключения", re.compile(r"\b(?:кроме|за исключением)\b", re.IGNORECASE)),
+    ("STR117", "одновременности", re.compile(r"\b(?:одновременно|удерживая|в то же время)\b", re.IGNORECASE)),
+]
+RESTRICTION_RE = re.compile(r"\b(?:только|лишь|исключительно)\b", re.IGNORECASE)
+# Синонимы внутри одной группы не считаются изменением смысла.
+MARKER_CANON = {"STR115": {"лишь": "только", "исключительно": "только"}}
+
+
+def literal_spans(text: str) -> List[Tuple[int, int]]:
+    """Возвращает диапазоны литералов: код, цитаты, ссылки, пути, ключи задач."""
+    spans = [match.span(1) for match in CODE_SPAN_RE.finditer(text)]
+    for match in QUOTE_LITERAL_RE.finditer(text):
+        for group in range(1, 4):
+            if match.group(group) is not None:
+                spans.append(match.span(group))
+                break
+    for regex in EXTRA_LITERAL_RES:
+        spans.extend(match.span(0) for match in regex.finditer(text))
+    return spans
+
+
+def merged_spans(text: str) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for start, end in sorted(literal_spans(text)):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def mask_from_spans(text: str, spans: List[Tuple[int, int]]) -> str:
+    """Заменяет литералы пробелами, не создавая объект на каждый символ."""
+    parts = []
+    last = 0
+    for start, end in spans:
+        parts.append(text[last:start])
+        parts.append(" " * (end - start))
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def mask_literals(text: str) -> str:
+    """Заменяет литералы пробелами: проверки смысла не считают код и цитаты."""
+    return mask_from_spans(text, merged_spans(text))
+
+
+def literal_counter(text: str, spans: Optional[List[Tuple[int, int]]] = None) -> Counter:
+    spans = merged_spans(text) if spans is None else spans
+    out: Counter = Counter()
+    for start, end in spans:
+        value = " ".join(text[start:end].split())
+        if value:
+            out[value] += 1
+    return out
+
+
+def normalize_number(token: str) -> str:
+    token = token.replace("\u00a0", "").replace(" ", "").replace(",", ".")
+    sign = ""
+    if token[:1] in "+-":
+        sign, token = token[0], token[1:]
+    parts = token.split(".")
+    whole = parts[0].lstrip("0") or "0"
+    if len(parts) == 1:
+        return ("-" if sign == "-" else "") + whole
+    frac = ".".join(parts[1:])
+    if len(parts) == 2:
+        frac = frac.rstrip("0")
+    if not frac:
+        return ("-" if sign == "-" else "") + whole
+    return ("-" if sign == "-" else "") + whole + "." + frac
+
+
+def number_counter(text: str, masked: Optional[str] = None) -> Counter:
+    masked = mask_literals(text) if masked is None else masked
+    masked = THOUSANDS_RE.sub("", masked)
+    return Counter(normalize_number(match.group(0)) for match in NUMBER_RE.finditer(masked))
+
+
+def canon_unit(unit: str, number: str = "") -> str:
+    low = unit.lower().replace("ё", "е")
+    if low.startswith("год"):
+        return "year"
+    if low == "г" and re.match(r"^(?:1[89]|20)\d{2}$", number):
+        return "year"  # «2020 г.» означает год, а не граммы
+    for prefix, canon in UNIT_CANON:
+        if low == prefix or (len(prefix) > 1 and low.startswith(prefix)):
+            return canon
+    return low
+
+
+def quantity_counter(text: str, masked: Optional[str] = None) -> Counter:
+    masked = mask_literals(text) if masked is None else masked
+    masked = THOUSANDS_RE.sub("", masked)
+    out: Counter = Counter()
+    for match in UNIT_RE.finditer(masked):
+        number = normalize_number(match.group(1))
+        out[(number, canon_unit(match.group(2), number))] += 1
+    return out
+
+
+def canon_bound(value: str) -> str:
+    low = " ".join(value.lower().split())
+    return BOUND_CANON.get(low, low)
+
+
+def marker_counters(text: str, masked: Optional[str] = None) -> Dict[str, Counter]:
+    masked = mask_literals(text) if masked is None else masked
+    masked = BOUND_RE.sub(lambda m: " " * len(m.group(0)), masked)
+    return {rule: Counter(
+        MARKER_CANON.get(rule, {}).get(m.group(0).lower(), m.group(0).lower())
+        for m in regex.finditer(masked)
+    ) for rule, _, regex in MARKERS}
+
+
+def bound_counter(masked: str) -> Counter:
+    """Считает числовые границы. «Более удобно» без числа границей не считается."""
+    out: Counter = Counter()
+    for match in BOUND_RE.finditer(masked):
+        tail = masked[match.end(): match.end() + 20]
+        head = masked[max(0, match.start() - 15): match.start()]
+        if not re.search(r"\d", tail + head):
+            continue
+        out[canon_bound(match.group(0))] += 1
+    return out
+
+
+def restriction_targets(text: str, masked: Optional[str] = None) -> List[Tuple[str, ...]]:
+    masked = mask_literals(text) if masked is None else masked
+    out = []
+    for match in RESTRICTION_RE.finditer(masked):
+        tail = re.split(r"[.!?;\n]", masked[match.end(): match.end() + 60], maxsplit=1)[0]
+        tail = RESTRICTION_RE.split(tail)[0]
+        words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+(?:-[A-Za-zА-Яа-яЁё0-9]+)*", tail)[:2]
+        target = tuple(word.lower().replace("ё", "е") for word in words)
+        if target:
+            out.append(target)
+    return out
+
+
+def format_counter(counter: Counter, limit: int = 4) -> str:
+    if not counter:
+        return "нет"
+    items = list(counter.items())[:limit]
+    return ", ".join("%s×%d" % (key, count) if count > 1 else str(key) for key, count in items)
+
+
+def compare_texts(before: str, after: str, path: str) -> List[Finding]:
+    """Сравнивает смысловые сигналы исходника и результата.
+
+    Проверка рекомендательная: она сообщает о возможной потере, а не
+    доказывает сохранение смысла.
+    """
+    if before == after:
+        return []
+    spans_before, spans_after = merged_spans(before), merged_spans(after)
+    masked_before = mask_from_spans(before, spans_before)
+    masked_after = mask_from_spans(after, spans_after)
+    findings: List[Finding] = []
+
+    def add(rule: str, message: str) -> None:
+        findings.append(Finding(path, None, rule, "warning", "адаптация навыка", message))
+
+    before_literals = literal_counter(before, spans_before)
+    after_literals = literal_counter(after, spans_after)
+    lost, added = before_literals - after_literals, after_literals - before_literals
+    if lost or added:
+        parts = []
+        if lost:
+            parts.append("пропало: " + ", ".join("«%s»" % shorten(key, 40) for key in list(lost)[:5]))
+        if added:
+            parts.append("добавилось: " + ", ".join("«%s»" % shorten(key, 40) for key in list(added)[:5]))
+        add("STR101", "Состав технических литералов изменился (%s). Сверьте исходник и результат."
+            % "; ".join(parts))
+
+    before_numbers = number_counter(before, masked_before)
+    after_numbers = number_counter(after, masked_after)
+    if before_numbers != after_numbers:
+        parts = []
+        lost, added = before_numbers - after_numbers, after_numbers - before_numbers
+        if lost:
+            parts.append("пропало: " + ", ".join(list(lost)[:5]))
+        if added:
+            parts.append("добавилось: " + ", ".join(list(added)[:5]))
+        add("STR102", "Состав чисел изменился (%s). Проверьте каждое число с его объектом."
+            % "; ".join(parts))
+    else:
+        before_q = quantity_counter(before, masked_before)
+        after_q = quantity_counter(after, masked_after)
+        lost_q = before_q - after_q
+        if lost_q:
+            pairs = ["%s %s" % pair for pair in list(lost_q)[:5]]
+            add("STR103", "Число осталось, а единица измерения изменилась: было %s. Сверьте величину."
+                % ", ".join(pairs))
+
+    before_markers = marker_counters(before, masked_before)
+    after_markers = marker_counters(after, masked_after)
+    for rule, label, _ in MARKERS:
+        old_counter, new_counter = before_markers[rule], after_markers[rule]
+        if old_counter == new_counter:
+            continue
+        parts = []
+        if old_counter - new_counter:
+            parts.append("пропало: " + format_counter(old_counter - new_counter))
+        if new_counter - old_counter:
+            parts.append("добавилось: " + format_counter(new_counter - old_counter))
+        add(rule, "Маркеров %s: было %d, стало %d (%s). Сверьте смысл."
+            % (label, sum(old_counter.values()), sum(new_counter.values()), "; ".join(parts)))
+
+    before_bounds, after_bounds = bound_counter(masked_before), bound_counter(masked_after)
+    if before_bounds != after_bounds:
+        add("STR118", "Числовая граница изменилась: было %s, стало %s."
+            % (format_counter(before_bounds), format_counter(after_bounds)))
+
+    before_restrictions = Counter(restriction_targets(before, masked_before))
+    after_restrictions = Counter(restriction_targets(after, masked_after))
+    if (sum(before_restrictions.values()) == sum(after_restrictions.values())
+            and before_restrictions != after_restrictions):
+        examples = []
+        lost_targets = list(before_restrictions - after_restrictions)
+        added_targets = list(after_restrictions - before_restrictions)
+        if lost_targets:
+            examples.append("было «%s»" % " ".join(lost_targets[0]))
+        if added_targets:
+            examples.append("стало «%s»" % " ".join(added_targets[0]))
+        add("STR120", "Ограничение «только» относится к другим словам: %s. Проверьте объект и условие."
+            % ", ".join(examples))
+
+    return findings
+
+
+# --------------------------------------------------------------------------
 # Обход файлов
 # --------------------------------------------------------------------------
 
@@ -922,17 +1328,36 @@ def iter_files(paths: Sequence[str], on_error=None) -> Iterable[str]:
                 dirs[:] = [d for d in dirs if d not in {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build"}]
                 for name in sorted(files):
                     ext = os.path.splitext(name)[1].lower()
-                    if ext in TEXT_EXT or ext in SOURCE_EXT:
-                        yield os.path.join(root, name)
+                    if ext not in TEXT_EXT and ext not in SOURCE_EXT:
+                        continue
+                    full = os.path.join(root, name)
+                    try:
+                        info = os.lstat(full)
+                    except OSError as error:
+                        if on_error:
+                            on_error(error)
+                        continue
+                    # Только обычные файлы: FIFO, устройства и ссылки пропускаются.
+                    if stat.S_ISREG(info.st_mode):
+                        yield full
         else:
             yield path
 
 
+MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
 def read_lines(path: str) -> List[str]:
+    """Читает текст. Принимает только обычный файл не больше MAX_FILE_BYTES."""
     if path == "-":
-        return sys.stdin.read().splitlines()
+        return sys.stdin.read(MAX_FILE_BYTES).splitlines()
+    info = os.stat(path)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError(0, "не обычный файл", path)
+    if info.st_size > MAX_FILE_BYTES:
+        raise OSError(0, "файл больше %d МБ" % (MAX_FILE_BYTES // (1024 * 1024)), path)
     with open(path, encoding="utf-8", errors="replace") as handle:
-        return handle.read().splitlines()
+        return handle.read(MAX_FILE_BYTES).splitlines()
 
 
 DISABLE_FILE_RE = re.compile(r"utr-lint:\s*disable-file")
@@ -940,12 +1365,24 @@ DISABLE_NEXT_RE = re.compile(r"utr-lint:\s*disable-next-line")
 DISABLE_LINE_RE = re.compile(r"utr-lint:\s*disable\b(?!-)")
 
 
+def prose_lines(lines: List[str]) -> Iterable[Tuple[int, str]]:
+    """Строки вне блоков кода: пример в ограде не считается маркером."""
+    in_fence = False
+    for number, line in enumerate(lines, start=1):
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            yield number, line
+
+
 def suppressed_lines(lines: List[str]) -> Optional[set]:
     """Возвращает номера подавленных строк. None означает «пропустить файл»."""
-    if any(DISABLE_FILE_RE.search(line) for line in lines[:30]):
+    content = list(prose_lines(lines))
+    if any(DISABLE_FILE_RE.search(line) for _, line in content):
         return None
     skip = set()
-    for number, line in enumerate(lines, start=1):
+    for number, line in content:
         if DISABLE_NEXT_RE.search(line):
             skip.add(number + 1)
         elif DISABLE_LINE_RE.search(line):
@@ -953,7 +1390,8 @@ def suppressed_lines(lines: List[str]) -> Optional[set]:
     return skip
 
 
-def analyse(path: str, linter: Linter, only_comments: Optional[bool]) -> List[Finding]:
+def analyse(path: str, linter: Linter, only_comments: Optional[bool],
+            before_text: Optional[str] = None) -> List[Finding]:
     lines = read_lines(path)
     skip = suppressed_lines(lines)
     if skip is None:
@@ -965,7 +1403,13 @@ def analyse(path: str, linter: Linter, only_comments: Optional[bool]) -> List[Fi
         findings = linter.check_document(path, units, break_lines=True)
     else:
         findings = linter.check_document(path, prepare_markdown(lines))
-    return [f for f in findings if f.line not in skip]
+    if before_text is not None:
+        before_cmp, after_cmp = before_text, "\n".join(lines)
+        if use_comments and ext in SOURCE_EXT:
+            before_cmp = "\n".join(t for _, t in extract_comments(before_text.splitlines(), ext))
+            after_cmp = "\n".join(t for _, t in extract_comments(lines, ext))
+        findings.extend(compare_texts(before_cmp, after_cmp, path))
+    return [f for f in findings if f.line is None or f.line not in skip]
 
 
 # --------------------------------------------------------------------------
@@ -973,15 +1417,23 @@ def analyse(path: str, linter: Linter, only_comments: Optional[bool]) -> List[Fi
 # --------------------------------------------------------------------------
 
 
+def clause_note(clause: str) -> str:
+    """Пункт ГОСТ или пометка адаптации навыка."""
+    if clause and clause[:1].isdigit():
+        return " (ГОСТ Р 58049-2017, пункт %s)" % clause
+    return " (%s)" % clause
+
+
 def report_text(findings: List[Finding], show_rules: bool) -> str:
     if not findings:
         return "Нарушений не найдено."
     lines = []
     for finding in findings:
+        location = finding.path if finding.line is None else "%s:%d" % (finding.path, finding.line)
         lines.append(
-            "%s:%d: %s [%s] %s (ГОСТ Р 58049-2017, пункт %s)"
-            % (finding.path, finding.line, finding.rule,
-               SEVERITY_RU[finding.severity], finding.message, finding.clause)
+            "%s: %s [%s] %s%s"
+            % (location, finding.rule, SEVERITY_RU[finding.severity],
+               finding.message, clause_note(finding.clause))
         )
         if finding.fragment and finding.fragment not in finding.message:
             lines.append("    → %s" % shorten(finding.fragment))
@@ -1003,7 +1455,8 @@ def report_json(findings: List[Finding]) -> str:
 def list_rules() -> str:
     lines = ["Правила линтера УТР (ГОСТ Р 58049-2017):", ""]
     for rule, severity, clause, title in RULES:
-        lines.append("%s  %-14s п. %-8s %s" % (rule, SEVERITY_RU[severity], clause, title))
+        target = ("п. " + clause) if clause[:1].isdigit() else clause
+        lines.append("%s  %-14s %-16s %s" % (rule, SEVERITY_RU[severity], target, title))
     return "\n".join(lines)
 
 
@@ -1015,10 +1468,14 @@ def run_hook(args) -> int:
     """
     try:
         payload = json.load(sys.stdin)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
+        return 0
+    if not isinstance(payload, dict):
         return 0
     tool_input = payload.get("tool_input") or {}
     tool_response = payload.get("tool_response") or {}
+    if not isinstance(tool_input, dict) or not isinstance(tool_response, dict):
+        return 0
     path = tool_response.get("filePath") or tool_input.get("file_path")
     if not isinstance(path, str) or not os.path.isfile(path):
         return 0
@@ -1026,7 +1483,10 @@ def run_hook(args) -> int:
     if ext not in TEXT_EXT and ext not in SOURCE_EXT:
         return 0
 
-    glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    try:
+        glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    except (OSError, ValueError):
+        return 0  # хук не должен прерывать ход из-за конфигурации
     linter = Linter(mode="code" if ext in SOURCE_EXT else "docs",
                     max_words=args.max_words, max_sentences=args.max_sentences,
                     glossary=glossary)
@@ -1042,8 +1502,10 @@ def run_hook(args) -> int:
 
     lines = ["Русский текст в %s нарушает УТР (ГОСТ Р 58049—2017). Исправьте:" % path]
     for finding in findings[:20]:
-        lines.append("- строка %d, %s (пункт %s): %s"
-                     % (finding.line, finding.rule, finding.clause, finding.message))
+        clause = ("пункт %s" % finding.clause) if finding.clause[:1].isdigit() else finding.clause
+        lines.append("- строка %s, %s (%s): %s"
+                     % (finding.line if finding.line is not None else "—",
+                        finding.rule, clause, finding.message))
     if len(findings) > 20:
         lines.append("- ещё %d находок" % (len(findings) - 20))
     print(json.dumps({
@@ -1070,6 +1532,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--max-words", type=int, default=20, help="предел слов в предложении (8.2.5.1)")
     parser.add_argument("--max-sentences", type=int, default=6, help="предел предложений в абзаце (8.2.6.2)")
     parser.add_argument("--lexicon", help="файл глоссария проекта в формате JSON (8.1.7)")
+    parser.add_argument("--before", metavar="ФАЙЛ",
+                        help="исходная версия: проверить, что смысл, числа и литералы не потеряны")
     parser.add_argument("--format", choices=["text", "json"], default="text", help="формат вывода")
     parser.add_argument("--fail-on", choices=["error", "warning", "info", "never"], default="error",
                         help="уровень, при котором код возврата равен 1 "
@@ -1085,13 +1549,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.list_rules:
         print(list_rules())
         return 0
+    if args.hook and args.before:
+        print("Параметры --hook и --before не сочетаются.", file=sys.stderr)
+        return 2
     if args.hook:
         return run_hook(args)
     if not args.paths:
         parser.print_help()
         return 0
 
-    glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    before_text = None
+    if args.before:
+        if (len(args.paths) != 1 or args.paths[0] == "-" or args.before == "-"
+                or os.path.isdir(args.paths[0])):
+            print("Параметр --before требует ровно один файл: каталог и стандартный ввод "
+                  "не поддерживаются.", file=sys.stderr)
+            return 2
+        try:
+            before_text = "\n".join(read_lines(args.before))
+        except OSError as error:
+            print("Файл не прочитан: %s (%s)" % (args.before, error), file=sys.stderr)
+            return 2
+
+    try:
+        glossary = Glossary.load(args.lexicon) if args.lexicon else None
+    except (OSError, ValueError) as error:
+        print("Глоссарий не прочитан: %s (%s)" % (args.lexicon, error), file=sys.stderr)
+        return 2
     linter = Linter(mode=args.mode, max_words=args.max_words,
                     max_sentences=args.max_sentences, glossary=glossary)
 
@@ -1106,7 +1590,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     for path in iter_files(args.paths, on_error=note_walk_error):
         try:
-            findings.extend(analyse(path, linter, args.only_comments))
+            findings.extend(analyse(path, linter, args.only_comments, before_text))
         except OSError as error:
             print("Файл не прочитан: %s (%s)" % (path, error), file=sys.stderr)
             read_error = True
@@ -1114,7 +1598,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     findings = dedupe(findings)
     threshold = SEVERITY_ORDER[args.min_severity or "info"]
     findings = [f for f in findings if SEVERITY_ORDER[f.severity] >= threshold]
-    findings.sort(key=lambda f: (f.path, f.line, -SEVERITY_ORDER[f.severity], f.rule))
+    findings.sort(key=lambda f: (f.path, f.line or 0, -SEVERITY_ORDER[f.severity], f.rule))
 
     if args.format == "json":
         print(report_json(findings))
